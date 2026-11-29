@@ -1357,3 +1357,25 @@ async function waitForExit(pid) {
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
 }
+
+test("a refused OAuth refresh turns into an actionable login hint", () => {
+  const written = [];
+  const { calls, handlers } = piHandlers();
+  const pi = new PiSession((line) => written.push(JSON.parse(line)), handlers);
+  pi.feed(
+    `${JSON.stringify({
+      type: "message_end",
+      message: {
+        role: "assistant",
+        stopReason: "error",
+        content: [],
+        errorMessage:
+          'OAuth refresh failed for openai-codex: OpenAI Codex token refresh failed (401): {"error":{"message":"Could not validate your refresh token. Please try signing in again.","type":"invalid_request_error","code":"invalid_refresh_token"}}',
+      },
+    })}\n`,
+  );
+  const notice = calls.find((call) => call.name === "system").args[0];
+  assert.match(notice, /^pi 这一轮出错：pi 的 openai-codex 登录凭据已失效/);
+  assert.match(notice, /pi auth login openai-codex/);
+  assert.doesNotMatch(notice, /invalid_refresh_token/);
+});
