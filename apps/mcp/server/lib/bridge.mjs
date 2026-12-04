@@ -14,6 +14,37 @@ import { PeerError } from "./peer.mjs";
 import { loadProfile } from "./profile.mjs";
 import { readJson, statePaths } from "./state.mjs";
 
+/**
+ * 连接重试策略：只对「等一会儿就会好」的瞬时故障重试。
+ * 凭据类错误重试多少次都不会变，反而把配对问题拖成 12 秒的黑屏，直接报。
+ */
+const CONNECT_RETRY_DELAYS_MS = [2_000, 4_000];
+const NON_RETRYABLE_CONNECT_CODES = new Set([
+  "device_revoked",
+  "device_expired",
+  "invalid_credential",
+  "channel_in_use",
+  "unpaired",
+  "identity_missing",
+  "identity_incomplete",
+  "wasm_unavailable",
+]);
+const RETRYABLE_CONNECT_CODES = new Set(["bridge_offline", "closed", "bridge_closed"]);
+const RETRYABLE_CONNECT_HINTS = ["中继数据帧超时", "中继控制消息超时"];
+
+/** 瞬时连接/握手超时才算可恢复；判不出来的按不可恢复处理（宁可快报错）。 */
+export function isRetryableConnectError(error) {
+  const code = typeof error?.code === "string" ? error.code : "";
+  if (NON_RETRYABLE_CONNECT_CODES.has(code)) return false;
+  if (RETRYABLE_CONNECT_CODES.has(code)) return true;
+  const message = String(error?.message ?? "");
+  return RETRYABLE_CONNECT_HINTS.some((hint) => message.includes(hint));
+}
+
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 const REQUIRED_IDENTITY_FIELDS = [
   "deviceId",
   "publicKey",
@@ -125,13 +156,27 @@ export class BridgeLink {
       });
     }
     try {
-      const { client, connection } = await connectDevice(noise, device);
-      this.client = client;
-      this.connection = connection;
-      debug("bridge 通道已建立");
-      return this;
+      let attempt = 0;
+      for (;;) {
+        if (this.#closing) throw new ToolError("closed", "连接器正在关闭，请重试。");
+        try {
+          const { client, connection } = await connectDevice(noise, device);
+          this.client = client;
+          this.connection = connection;
+          debug("bridge 通道已建立");
+          return this;
+        } catch (error) {
+          const backoff = CONNECT_RETRY_DELAYS_MS[attempt];
+          if (backoff === undefined || !isRetryableConnectError(error)) throw error;
+          attempt += 1;
+          debug(
+            `bridge 通道建立失败（第 ${attempt} 次）：${error?.message ?? error}；${backoff}ms 后重试`,
+          );
+          await delay(backoff);
+        }
+      }
     } catch (error) {
-      throw mapConnectError(error, identity, relayUrl);
+      throw error instanceof ToolError ? error : mapConnectError(error, identity, relayUrl);
     }
   }
 
