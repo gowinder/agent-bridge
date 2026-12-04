@@ -46,6 +46,7 @@ The Mac dials out to a relay. **Nothing listens on an inbound port**, no tunnel 
 - [How it compares](#how-it-compares)
 - [FAQ](#faq)
 - [Limitations](#limitations)
+- [MCP server](#mcp-server)
 - [Development](#development)
 - [Deployment](#deployment)
 - [License](#license)
@@ -353,11 +354,37 @@ These are properties of the design, not bugs to work around:
 
 Full detail, protocol reference and troubleshooting: [docs/GUIDE.md](docs/GUIDE.md).
 
+## MCP server
+
+`apps/mcp` is a stdio MCP server that lets an agent running on another machine
+drive the pi / Claude Code sessions the bridge hosts on your Mac: open a session
+in an allowlisted directory, send work, read the reply, wait for the turn to
+finish, archive it. It is **not** a remote shell — it only touches the sessions
+it opened (or that the user adopts by name), maps none of the shell / filesystem
+/ device protocol methods, and the relay still sees only ciphertext. Pairing is a
+one-time invite plus the same six-digit code comparison as the web client.
+
+Install steps, the MCP host configuration snippet, the pairing walkthrough, a
+first-task example, the optional listener and troubleshooting are in
+[apps/mcp/README.md](apps/mcp/README.md).
+
+The server ships on npm as **`@craftstead/agent-bridge-mcp`** (scoped to the same
+publisher as `@craftstead/protocol` and `@craftstead/crypto`); the packaged bin
+is still `agent-bridge-mcp`, and the MCP `serverInfo` name stays
+`agent-bridge-mcp`.
+
+```sh
+npx -y @craftstead/agent-bridge-mcp        # or: npm i -g @craftstead/agent-bridge-mcp
+```
+
+Running it from a clone (`npm run mcp`) works the same way.
+
 ## Development
 
 ```
 apps/bridge        Node daemon: relay client, session adapters, admin API, push
 apps/menubar       Swift AppKit menu bar app (LSUIElement)
+apps/mcp           stdio MCP server that drives hosted sessions (Node, no build step)
 apps/relay         Cloudflare Worker + Durable Object `Room`
 apps/web           Vite SPA / PWA (TypeScript, no framework)
 packages/protocol  Wire types, method names, limits
@@ -373,6 +400,8 @@ npm test             # build + node:test
 npm run web          # vite dev server for the web client
 npm run relay:dev    # wrangler dev for the relay
 npm run bridge -- serve
+npm run mcp          # stdio MCP server (apps/mcp), for an MCP host to spawn
+npm run test:mcp     # apps/mcp offline selftests
 ```
 
 Branching and release rules are in `AGENTS.md`: `develop` deploys the preview relay, `main` deploys production, feature branches come from `develop`, and production deploys are gated on a version bump in the root `package.json`.
