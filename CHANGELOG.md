@@ -4,6 +4,34 @@
 
 ## [Unreleased]
 
+## [0.11.17] - 2026-12-04
+
+修 `v0.11.16` 正式版 DMG 打不开：随包发出的 Noise wasm 过不了启动时的完整性校验。
+
+### Fixed
+
+- **`v0.11.16` 正式版 DMG 无法启动（`wasm_integrity_failed`）**：`packages/crypto/wasm/noise.wasm`
+  此前是本地构建产物、被 gitignore，CI 每次用 runner 上的 rustc 现场重编。rustc/LLVM 一换版本，
+  同一份 Rust 源码就编出不同字节，而 `packages/crypto/src/node.ts` 钉死了 sha256 与字节数，
+  于是包里的 wasm 与钉死值失配、加载即拒绝（fail closed，by design）。现在入库的 `noise.wasm`
+  就是钉死值那一次构建的产物（182570 字节，
+  sha256=`32607f32a5e2aa6ab9a550abe20bde76006834b09e7cdf6449e0132bb4f6f4a7`），CI 不再重编。
+
+### Changed
+
+- **`packages/crypto/wasm/noise.wasm` 纳入版本库管理**：`.gitignore` 保留
+  `packages/crypto/wasm/*.wasm` 通配，另放行这一份。发版与部署工作流删掉 `rustup target add` 与
+  `npm run build:wasm`（不再需要 Rust 工具链，也不会覆盖入库产物），改为跑完整性门禁。
+- **`check-wasm.mjs` 做真校验**：从 `src/node.ts` 解析钉死的 `NOISE_WASM_SHA256` /
+  `NOISE_WASM_BYTES`（单一来源，不复制第二份常量），实时计算产物的 sha256 与字节数并比对；
+  文件缺失、常量解析不到、哈希/字节数失配一律非零退出并打印期望与实际值。
+- **DMG smoke test 增加真实加载**：发版前用打进 `.app` 的 node 直接 `import()` bundle 里的
+  `@craftstead/crypto/dist/node.js`，跑 `loadNoiseNode()` + `generateKeyPair()`，
+  确认进 DMG 的那份 wasm 能过完整性校验并成功实例化。
+- README、`docs/GUIDE.md`、`apps/mcp/README.md` 与 MCP 的 `wasm_unavailable` /
+  `wasm_integrity_failed` hint 同步为「wasm 已入库，缺了用 `git checkout` 还原」，
+  不再引导用户用 `build:wasm` 现场重编顶替。
+
 ## [0.11.16] - 2026-12-04
 
 相对上一个正式版 `0.11.10`，本版合入 `0.11.11-rc.1` ~ `0.11.16-rc.1` 六个预发布，以及首次进入正式版的 `apps/mcp`。
