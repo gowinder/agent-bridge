@@ -237,6 +237,14 @@ enum L10nTables {
         "%@ 执行失败（%d）": "%@ failed (exit code %d)",
         "语言": "Language",
         "跟随系统": "Follow the system",
+        "通用": "General",
+        "托管": "Hosted",
+        "工具": "Tools",
+        "阻止系统休眠": "Prevent system sleep",
+        "阻止整台 Mac 空闲睡眠，云端定时任务与远程会话不会因休眠中断；屏幕仍可照常熄灭。": "Stops the Mac from idle-sleeping so scheduled cloud jobs and remote sessions are not cut off. The display can still turn off as usual.",
+        "无法阻止系统休眠": "Could not prevent system sleep",
+        "系统拒绝了电源断言（IOPMAssertion）。可能被企业策略或其它电源管理工具限制。": "The system refused the power assertion (IOPMAssertion). It may be limited by a corporate policy or another power-management tool.",
+        "只监听本机回环地址（127.0.0.1）；网页、命令行和菜单栏都通过它操作 Bridge。": "Listens on the loopback address only (127.0.0.1); the web page, CLI and menu bar all drive the Bridge through it.",
     ]
 
     static let ja: [String: String] = [
@@ -473,6 +481,14 @@ enum L10nTables {
         "%@ 执行失败（%d）": "%@ の実行に失敗しました（終了コード %d）",
         "语言": "言語",
         "跟随系统": "システムに合わせる",
+        "通用": "一般",
+        "托管": "ホスト",
+        "工具": "ツール",
+        "阻止系统休眠": "システムスリープを防ぐ",
+        "阻止整台 Mac 空闲睡眠，云端定时任务与远程会话不会因休眠中断；屏幕仍可照常熄灭。": "Mac のアイドルスリープを防ぎ、クラウドの定期タスクやリモートセッションが途切れないようにします。画面は通常どおり消灯できます。",
+        "无法阻止系统休眠": "システムスリープを防げません",
+        "系统拒绝了电源断言（IOPMAssertion）。可能被企业策略或其它电源管理工具限制。": "システムが電源アサーション（IOPMAssertion）を拒否しました。企業ポリシーや他の電源管理ツールによって制限されている可能性があります。",
+        "只监听本机回环地址（127.0.0.1）；网页、命令行和菜单栏都通过它操作 Bridge。": "ループバックアドレス（127.0.0.1）のみを待ち受けます。Web ページ、CLI、メニューバーはいずれもここ経由で Bridge を操作します。",
     ]
 
     static let ko: [String: String] = [
@@ -709,6 +725,14 @@ enum L10nTables {
         "%@ 执行失败（%d）": "%@ 실행 실패(종료 코드 %d)",
         "语言": "언어",
         "跟随系统": "시스템 설정 따르기",
+        "通用": "일반",
+        "托管": "호스팅",
+        "工具": "도구",
+        "阻止系统休眠": "시스템 잠자기 방지",
+        "阻止整台 Mac 空闲睡眠，云端定时任务与远程会话不会因休眠中断；屏幕仍可照常熄灭。": "Mac이 유휴 상태로 잠들지 않게 하여 클라우드 예약 작업과 원격 세션이 끊기지 않도록 합니다. 화면은 평소처럼 꺼질 수 있습니다.",
+        "无法阻止系统休眠": "시스템 잠자기를 방지할 수 없습니다",
+        "系统拒绝了电源断言（IOPMAssertion）。可能被企业策略或其它电源管理工具限制。": "시스템이 전원 어서션(IOPMAssertion)을 거부했습니다. 기업 정책이나 다른 전원 관리 도구로 제한되었을 수 있습니다.",
+        "只监听本机回环地址（127.0.0.1）；网页、命令行和菜单栏都通过它操作 Bridge。": "루프백 주소(127.0.0.1)에서만 수신합니다. 웹 페이지, CLI, 메뉴 막대 모두 이 포트로 Bridge를 제어합니다.",
     ]
 
     static let es: [String: String] = [
@@ -945,6 +969,14 @@ enum L10nTables {
         "%@ 执行失败（%d）": "%@ falló (código %d)",
         "语言": "Idioma",
         "跟随系统": "Seguir el sistema",
+        "通用": "General",
+        "托管": "Alojado",
+        "工具": "Herramientas",
+        "阻止系统休眠": "Evitar la suspensión del sistema",
+        "阻止整台 Mac 空闲睡眠，云端定时任务与远程会话不会因休眠中断；屏幕仍可照常熄灭。": "Impide que el Mac entre en reposo por inactividad para que las tareas programadas en la nube y las sesiones remotas no se corten. La pantalla puede apagarse con normalidad.",
+        "无法阻止系统休眠": "No se pudo evitar la suspensión",
+        "系统拒绝了电源断言（IOPMAssertion）。可能被企业策略或其它电源管理工具限制。": "El sistema rechazó la aserción de energía (IOPMAssertion). Puede estar limitado por una política corporativa u otra herramienta de gestión de energía.",
+        "只监听本机回环地址（127.0.0.1）；网页、命令行和菜单栏都通过它操作 Bridge。": "Solo escucha en la dirección de bucle local (127.0.0.1); la web, la CLI y la barra de menús operan el Bridge a través de ella.",
     ]
 
     static let fr: [String: String] = [
@@ -1181,6 +1213,14 @@ enum L10nTables {
         "%@ 执行失败（%d）": "Échec de %@ (code %d)",
         "语言": "Langue",
         "跟随系统": "Suivre le système",
+        "通用": "Général",
+        "托管": "Hébergé",
+        "工具": "Outils",
+        "阻止系统休眠": "Empêcher la mise en veille",
+        "阻止整台 Mac 空闲睡眠，云端定时任务与远程会话不会因休眠中断；屏幕仍可照常熄灭。": "Empêche le Mac de se mettre en veille par inactivité afin que les tâches planifiées dans le cloud et les sessions distantes ne soient pas interrompues. L'écran peut toujours s'éteindre normalement.",
+        "无法阻止系统休眠": "Impossible d'empêcher la mise en veille",
+        "系统拒绝了电源断言（IOPMAssertion）。可能被企业策略或其它电源管理工具限制。": "Le système a refusé l'assertion d'alimentation (IOPMAssertion). Cela peut être limité par une stratégie d'entreprise ou un autre outil de gestion de l'alimentation.",
+        "只监听本机回环地址（127.0.0.1）；网页、命令行和菜单栏都通过它操作 Bridge。": "N'écoute que sur l'adresse de bouclage (127.0.0.1) : la page web, la CLI et la barre de menus pilotent le Bridge via ce port.",
     ]
 
     static let de: [String: String] = [
@@ -1417,6 +1457,14 @@ enum L10nTables {
         "%@ 执行失败（%d）": "%@ ist fehlgeschlagen (Code %d)",
         "语言": "Sprache",
         "跟随系统": "Systemeinstellung folgen",
+        "通用": "Allgemein",
+        "托管": "Hosting",
+        "工具": "Werkzeuge",
+        "阻止系统休眠": "Systemruhezustand verhindern",
+        "阻止整台 Mac 空闲睡眠，云端定时任务与远程会话不会因休眠中断；屏幕仍可照常熄灭。": "Verhindert den Leerlauf-Ruhezustand des Mac, damit geplante Cloud-Aufgaben und Remote-Sitzungen nicht abbrechen. Das Display kann sich weiterhin wie gewohnt ausschalten.",
+        "无法阻止系统休眠": "Systemruhezustand konnte nicht verhindert werden",
+        "系统拒绝了电源断言（IOPMAssertion）。可能被企业策略或其它电源管理工具限制。": "Das System hat die Energie-Zusicherung (IOPMAssertion) abgelehnt. Möglicherweise wird sie durch eine Unternehmensrichtlinie oder ein anderes Energieverwaltungstool eingeschränkt.",
+        "只监听本机回环地址（127.0.0.1）；网页、命令行和菜单栏都通过它操作 Bridge。": "Lauscht nur auf der Loopback-Adresse (127.0.0.1); Webseite, CLI und Menüleiste steuern die Bridge darüber.",
     ]
 
     static let pt: [String: String] = [
@@ -1653,5 +1701,13 @@ enum L10nTables {
         "%@ 执行失败（%d）": "%@ falhou (código %d)",
         "语言": "Idioma",
         "跟随系统": "Seguir o sistema",
+        "通用": "Geral",
+        "托管": "Hospedado",
+        "工具": "Ferramentas",
+        "阻止系统休眠": "Impedir a suspensão do sistema",
+        "阻止整台 Mac 空闲睡眠，云端定时任务与远程会话不会因休眠中断；屏幕仍可照常熄灭。": "Impede que o Mac entre em repouso por inatividade, para que as tarefas agendadas na nuvem e as sessões remotas não sejam interrompidas. A tela ainda pode apagar normalmente.",
+        "无法阻止系统休眠": "Não foi possível impedir a suspensão",
+        "系统拒绝了电源断言（IOPMAssertion）。可能被企业策略或其它电源管理工具限制。": "O sistema recusou a asserção de energia (IOPMAssertion). Pode estar limitado por uma política corporativa ou outra ferramenta de gestão de energia.",
+        "只监听本机回环地址（127.0.0.1）；网页、命令行和菜单栏都通过它操作 Bridge。": "Escuta apenas no endereço de loopback (127.0.0.1); a página web, a CLI e a barra de menus controlam a Bridge por ele.",
     ]
 }
