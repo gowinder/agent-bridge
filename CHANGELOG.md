@@ -4,6 +4,107 @@
 
 ## [Unreleased]
 
+## [0.11.16] - 2026-12-04
+
+相对上一个正式版 `0.11.10`，本版合入 `0.11.11-rc.1` ~ `0.11.16-rc.1` 六个预发布，以及首次进入正式版的 `apps/mcp`。
+
+### Added
+
+- **新增 `apps/mcp`**：一个 stdio MCP server，让外部 agent（如云端 Muse）经本仓中继驱动 Mac 上
+  bridge 托管的 pi / Claude Code 会话 —— 建会话、派活、读结果、等待回合、归档；另有可选的
+  listener 组件把「跑完 / 等用户」写进事件流。九个工具、会话登记册与会话模型与生产实现一致；
+  设备身份与会话登记册存在每用户配置目录，不入仓。安装与配对见 `apps/mcp/README.md`。
+- MCP server 的会话登记册加了**跳进程文件锁与事务 API**（`acquireFileLock`、`readRegistry` /
+  `updateRegistry`、`writeStateJsonAtomic`）：每次工具调用都是短命新进程，原来「全量读 → 内存改 →
+  整文件写回」在并发调用下会互相盖掉新条目与发送审计（registry lost-update）。现在所有
+  read-modify-write 都在 `registry.json.lock` 里做，桥调用/轮询等网络 I/O 一律放锁外，写完网络
+  结果前在锁内**重新读取最新登记册**再落账；登记册本身改为 tmp + rename 原子写。陈旧锁回收分三条
+  通道：同机死 pid 立即回收、活 pid 需锁龄 >120s 且 300ms 二次确认无活动、不可解析锁走 250ms/2s
+  短通道，回收前都比对 inode/dev，释放时只删自己 token 的锁。
+- 菜单栏设置新增**「阻止系统休眠」**：用 IOKit 电源断言只拦**空闲睡眠**，合盖、手动睡眠、电量告急
+  仍然照常睡，屏幕也可以按用户设定熄灭。这样云端定时任务与远程会话不会因为 Mac 一段时间没人动
+  就整台中继断线，同时不会把电池耗光；开关存在偏好里，退出时释放断言。系统拒绝创建断言（例如被
+  企业策略限制）时开关自动弹回关闭并给出提示，不会假装已生效。
+- **中继心跳探活**：连接成功（收到 `ready`）之后每 30s 发一次 ping，15s 内收不到 pong 就判定这条
+  连接已经死了，主动以 code `4000` 关闭并触发重连。原来的连接在半开状态下（对方机器断电、NAT
+  会话表过期）看着还是连着的，实际收发全无。
+- **新增第三个托管引擎「Codex · App Server」**：走 OpenAI 官方 `codex app-server` 协议（stdio 上的
+  JSON-RPC），Bridge 自己起进程、新建 Codex 线程，流式回复、工具活动与协议内审批都接进网页；
+  桌面 app 不用开着。每会话一条线程，线程记在 `~/.codex/sessions`，桌面 app 里可搜索、可续；
+  Bridge 重启或空闲停进程后按 `thread/resume` 续同一条线程。新建时可以填一个已有的 `threadId`
+  接管（例如桌面 app 建的线程）。默认沙箱 `workspace-write`、审批 `on-request`，需要升级权限时在
+  网页里批/拒；停止回合走 `turn/interrupt`，不硬杀进程。
+- Codex 桌面线程发不出去时（这个版本的 ChatGPT 桌面已经移除本地 IPC），输入框上方出现
+  **「用 App Server 接管这个线程」**：点一下带着这条线程的 threadId 去新建托管会话，建完由
+  Bridge 用官方 app-server 驱动同一条线程。
+- 仓库根新增 `glama.json`：Glama MCP 目录的服务器声明（`$schema` + maintainers）。
+- README 安装一节末尾加了 Windows / Linux 需求投票入口（issue #253）。
+
+### Changed
+
+- 菜单栏设置页重构成**多个 Tab（常规 / 连接 / 托管 / 工具 / 日志）**，统一用纵向堆栈排版，长文案
+  自动换行；此前菜单栏多语言文案一长就被截断成省略号。六种语言的文案表同步补齐。
+- bridge 日志的时间戳由只有时分秒改为 **`YYYY-MM-DD HH:mm:ss`**，跨天排查时不再分不清是哪一天。
+- **MCP 握手与瞬时故障自动退避重试**（`apps/mcp/server/lib/bridge.mjs` 的 `BridgeLink.connect()`）：
+  对「等一会儿就会好」的故障（`bridge_offline` / `closed` / `bridge_closed`，以及「中继数据帧超时」
+  「中继控制消息超时」两类握手超时）最多重试 2 次，间隔 2000ms / 4000ms；`device_revoked`、
+  `device_expired`、`invalid_credential`、`channel_in_use`、`unpaired`、`identity_missing`、
+  `identity_incomplete`、`wasm_unavailable` 这类重试也不会变的错误立即失败，不再把配对问题拖成
+  12 秒黑屏；判不出类型的错误按不可恢复处理。关闭过程中不再发起新连接。
+- MCP server 的 `profile.relayUrl` 改为严格校验：`wss://`/`https://` 任意主机，`ws://`/`http://`
+  只接受回环（localhost / 127.0.0.1 / ::1）；非法值不再入 profile，回落到默认中继并留下
+  「relayUrl 已拒绝」warning（与 `lib/pairing.mjs` 的邀请解析口径一致）。
+- 三个包做好公开发布准备（不内联打包，`@craftstead/protocol`、`@craftstead/crypto` 也一并上 npm）：
+  前两个去掉 `private`，加 `publishConfig.access=public` 与 `prepublishOnly` 构建（crypto 另加
+  wasm 存在性校验——`wasm/noise.wasm` 是构建产物、不在 git 里，缺了直接中止发布，避免烧掉不可复用
+  的版本号）；MCP server 的 npm 名定为 **`@craftstead/agent-bridge-mcp`**（裸名 `agent-bridge-mcp`
+  已被第三方占用），加 `publishConfig.access=public`，两个依赖从 `*` 改成 `^0.1.1`，并补上
+  `mcpName`；`@craftstead/protocol` 与 `@craftstead/crypto` 升到 **0.1.1** 重发。bin 名
+  （`agent-bridge-mcp*`）与 MCP `serverInfo.name`（`agent-bridge-mcp`）保持原样——它们是协议层
+  名字，与 npm 包名无关。
+- `packages/crypto` 在 Node 侧加载 `wasm/noise.wasm` 时做 **SHA-256 完整性断言**（`loadNoiseNode`
+  在 instantiate 之前比对钉死的哈希与字节数，不一致抛结构化 `WasmIntegrityError`，
+  `code=wasm_integrity_failed`），MCP server 对这类失败给出专门提示。
+- `apps/mcp` 升到 **0.1.1**（`Dockerfile` 的 npm 安装版本同步），自测从 178 项扩到 239 项
+  （并发 / 锁陈旧策略 / C-1 / P-1 / 副本兼容性）。
+- README 重写为便于引用与检索的结构：开头事实块、mermaid 架构图、带数字的功能清单、托管引擎表、
+  对比表、FAQ 入口；新增根目录 `FAQ.md`。修掉三处过时表述（界面只有中文、托管只支持 Claude Code、
+  只有托管能新建会话）。
+- pi 会话里 provider 登录凭据失效时（例如 `openai-codex` 的 refresh token 被拒），不再把 401 的
+  JSON 原样贴进对话，改为一行动作提示：在终端执行 `pi auth login <provider>` 重新登录后重发，
+  会话历史不受影响；还报错就先 `pi auth logout` 再登录，并说明 Codex 桌面版与 pi 各存一份凭据、
+  两边刷新会互相挤掉。
+
+### Fixed
+
+- 心跳判死之后不再等底层 socket 派发 `close` 事件：`close()` 之后挂 3s 兜底定时器，死连接上
+  `waitClosed()` 也能及时返回，外层重连不会停摆。
+- 往中继写数据时底层抛错不再静默返回（原来调用方以为发出去了，实际这条连接已经废了），改为立刻
+  判定连接已死并重连。
+- 心跳与兜底定时器全部 `unref`，不再阻挡 bridge 进程正常退出。
+- 用 App Server 接管 Codex 桌面线程后会看不到历史：现在接管时从 `thread/turns/list` 把 codex 自己
+  记的回合读回来写进 Bridge 转录，用户提问、助手回复、工具活动都在，翻页加载历史也正常。
+- Codex 托管会话的上下文用量显示成 100%（例如 28.0M / 475k）：之前拿整条线程的累计用量除上下文
+  窗口，还把已经包含在输入里的缓存读又加了一遍。现在只认本回合快照 `last`，用量按 `inputTokens` 算。
+- Codex 托管会话（含 App Server 接管的线程）生成的图片打不开：`imageGeneration` / `imageView`
+  这些 item 之前直接丢掉，网页上点路径又因为图片在 `~/.codex/generated_images` 里被判成越界。
+  现在这些 item 按 markdown 图片进转录，网页里显示缩略图、点开能看大图、下载原文件；`fs.read`
+  单独放行这一个目录下的图片文件，别的路径照旧拒绝。
+- 先开 Bridge、后开 ChatGPT 桌面时给 Codex 线程发消息会报「连不上 IPC 通道」：桌面刚启动时
+  `ipc.sock` 还是上一轮的旧文件，连接先被拒绝。现在会重试约 3 秒把启动窗口盖住，失败时也会说清楚
+  是「只剩旧 socket 文件」还是「桌面没在运行」。
+- 这个版本的 ChatGPT 桌面已移除 `ipc.sock` 线程通道：列会话时会探一次真实连接，探不通就把 Codex
+  线程标成不可发送并写明原因，不再点下去才在发送状态里报错。
+- 菜单栏「阻止系统休眠」失败提示的错别字（「系统拒绍了电源断言」→「系统拒绝了电源断言」），
+  修正后与 `L10nTables.swift` 的键名一致，八种语言都能正确本地化。
+
+### Notes
+
+- 当前发布的 `@craftstead/crypto@0.1.1` 不含加载期完整性断言；npm 消费者要拿到该断言需要 crypto
+  后续发版并抬 `apps/mcp` 的依赖范围。本地重建 wasm 若与钉死的构建不同，会 fail closed，改 wasm
+  必须同一次提交里更新常量。
+- `npm login` / `npm publish` 属于账号持有人操作，不在本次改动内。
+
 ## [0.11.16-rc.1] - 2026-12-04
 
 ### Added
@@ -95,16 +196,7 @@
 - README 安装一节末尾加了 Windows / Linux 需求投票入口：桌面 app 目前只支持 macOS，
   想要其他平台可以去 issue #253 投票。
 
-
-## [0.11.10-rc.1] - 2026-11-23
-
-### Fixed
-
-- 预发布 tag 可以直接打在 `develop` 的提交上：release 工作流原来要求 tag 指向 main 上的提交，
-  每出一个 rc 都得先把 develop 合进 main、顺带把生产部署成 rc，而预览版本来就跟着 develop 走。
-  正式 tag 仍然只认 main。
-- 「下载原文件」在旧 Bridge 上不再存一个乱码文件：旧版不认 `binary` 参数，会把二进制当文本读回来，
-  现在直接提示先更新这台 Mac 上的 Bridge。
+## [0.11.10] - 2026-11-23
 
 ### Added
 
@@ -113,7 +205,6 @@
 - 预览不了的文件（PDF、压缩包、视频、超大图片）现在给一个「下载原文件」：走原始字节下载，
   不再把二进制硬当文本渲染成乱码。文件浏览侧栏和正文里的文件引用都适用；受单条消息大小限制
   （约 2 MB），更大的文件仍然下不了。
-
 - 历史面板新增「快速清理」：选 12 小时 / 1 天 / 3 天 / 5 天 / 7 天 / 15 天中的一档，列出超过该时长
   没更新过的 Bridge 托管会话，核对标题后一次归档；置顶、正在跑、等回答的会跳过。桌面会话不参与
   （Bridge 无法归档它们），归档后可在工程页「显示已归档」找回。
@@ -126,6 +217,14 @@
   现在同时给出这一轮的开始时间、耗时（运行中每秒刷新）和最新消息更新时间；任务页显示同一组时间，不逐秒刷新。
 - 桌面端也能收起输入框了：收起按钮和「写消息…」恢复条原先只在 ≤720px 的窄屏出现，现在两端共用同一套
   样式与 localStorage 记忆。发送后自动收起仍然只在窄屏生效，桌面端保持展开，不打断连续输入。
+
+### Fixed
+
+- 预发布 tag 可以直接打在 `develop` 的提交上：release 工作流原来要求 tag 指向 main 上的提交，
+  每出一个 rc 都得先把 develop 合进 main、顺带把生产部署成 rc，而预览版本来就跟着 develop 走。
+  正式 tag 仍然只认 main。
+- 「下载原文件」在旧 Bridge 上不再存一个乱码文件：旧版不认 `binary` 参数，会把二进制当文本读回来，
+  现在直接提示先更新这台 Mac 上的 Bridge。
 
 ## [0.11.9] - 2026-11-22
 
