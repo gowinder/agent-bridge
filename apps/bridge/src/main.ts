@@ -405,8 +405,17 @@ async function commandStatus(): Promise<void> {
   }
 }
 
+/** 本地时间 `YYYY-MM-DD HH:mm:ss`：跨天排查时只有时分秒会分不清是哪一天。 */
+function logTimestamp(date = new Date()): string {
+  const pad = (value: number): string => String(value).padStart(2, "0");
+  return (
+    `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ` +
+    `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
+  );
+}
+
 function log(line: string): void {
-  console.log(`[${new Date().toLocaleTimeString()}] ${line}`);
+  console.log(`[${logTimestamp()}] ${line}`);
 }
 
 /** 菜单栏里的一天以内只显示时分，跨天的补上日期。 */

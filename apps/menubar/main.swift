@@ -108,6 +108,45 @@ final class FlippedView: NSView {
     override var isFlipped: Bool { true }
 }
 
+/// 多行说明文字。
+///
+/// Auto Layout 下 NSTextField 的换行高度依赖 `preferredMaxLayoutWidth`：宽度由约束决定、
+/// 这个值却是 0 时，字段会按「一行」上报固有尺寸，后面几行就被裁掉。这里在每次布局时
+/// 把真实宽度同步回去，高度因此总是被换行结果撑开。
+final class WrappingLabel: NSTextField {
+    init(_ text: String, size: CGFloat = 11.5, color: NSColor = .secondaryLabelColor) {
+        super.init(frame: .zero)
+        stringValue = text
+        font = .systemFont(ofSize: size)
+        textColor = color
+        isEditable = false
+        isSelectable = false
+        isBordered = false
+        drawsBackground = false
+        usesSingleLineMode = false
+        lineBreakMode = .byWordWrapping
+        maximumNumberOfLines = 0
+        cell?.wraps = true
+        cell?.isScrollable = false
+        setContentCompressionResistancePriority(.required, for: .vertical)
+        setContentHuggingPriority(.defaultLow, for: .horizontal)
+        // 初值不能是 0：为 0 时固有宽度等于「一整行文字」，会把窗口撑到比设定尺寸更宽。
+        preferredMaxLayoutWidth = 240
+    }
+
+    required init?(coder: NSCoder) {
+        nil
+    }
+
+    override func layout() {
+        super.layout()
+        if bounds.width > 0, preferredMaxLayoutWidth != bounds.width {
+            preferredMaxLayoutWidth = bounds.width
+            super.layout()
+        }
+    }
+}
+
 /// 动态系统色只有绘制那一刻才有明确外观：`.cgColor` 提前赋给 layer，会把赋值时刻
 /// （视图还没挂进窗口时）的解析结果——通常是浅色——冻进 layer；深色窗口里卡片
 /// 就永远是白的，而文字跟着 effectiveAppearance 重新解析成白色，白字落在白卡上。
@@ -584,6 +623,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // 设定窗口与消息气泡
     private var settingsWindow: NSWindow?
+    private let sleepAssertion = SleepAssertionManager()
+    private var settingsSegmented: NSSegmentedControl?
+    private var settingsPages: [NSView] = []
     private var settingsStatusDot: NSView?
     /// 状态点当前颜色（动态色）：renderSettings 只改这里，由 dot 的 updateLayer 按绘制时刻外观解析。
     private var settingsStatusColor: NSColor = .systemGray
@@ -594,6 +636,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var settingsPortLabel: NSTextField?
     private var settingsBypassSwitch: NSSwitch?
     private var settingsDirsDoc: FlippedView?
+    private var settingsDirsScroll: NSScrollView?
     /// 「确认中…」的轮询计数：设置页关掉后不该继续无限重拉。
     private var settingsAuthTicks = 0
     private var settingsAddDirButton: NSButton?
@@ -603,6 +646,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var settingsTerminalSwitch: NSSwitch?
     private var settingsExpiryReminderSwitch: NSSwitch?
     private var settingsMessageBubbleSwitch: NSSwitch?
+    private var settingsPreventSleepSwitch: NSSwitch?
     private var settingsAutoUpdateSwitch: NSSwitch?
     private var settingsReleaseUpgradeSwitch: NSSwitch?
     private var autoUpdateTimer: Timer?
@@ -628,6 +672,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var messageBubbleEnabled: Bool {
         get { UserDefaults.standard.object(forKey: "messageBubbleEnabled") as? Bool ?? true }
         set { UserDefaults.standard.set(newValue, forKey: "messageBubbleEnabled") }
+    }
+
+    /// 阻止系统空闲睡眠。默认关：多数人只有跑长任务时才需要。
+    private var preventSystemSleep: Bool {
+        get { UserDefaults.standard.bool(forKey: SleepAssertionManager.defaultsKey) }
+        set { UserDefaults.standard.set(newValue, forKey: SleepAssertionManager.defaultsKey) }
     }
     private var settingsTable: NSTableView?
     private var settingsCountLabel: NSTextField?
@@ -674,6 +724,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         // 提醒是默认开着的：启动时要先把通知权限拿到，否则到点也弹不出来。
         if expiryReminderEnabled { requestNotificationPermission() }
+        // 开机恢复「阻止系统休眠」：偏好开着就立刻拿电源断言。
+        sleepAssertion.apply(preventSystemSleep)
         timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
             Task { await self?.refresh() }
         }
@@ -1513,61 +1565,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: - 设定窗口
 
+    /// 设置页的 5 个 Tab：状态 → 连接 → 托管 → 工具 → 日志。
+    /// 顺序按用户排查问题的顺序排：先看桥在不在，再看连没连上，最后才是细项。
+    private enum SettingsTab: Int, CaseIterable {
+        case general, connection, hosted, tools, logs
+
+        var title: String {
+            switch self {
+            case .general: return T("常规")
+            case .connection: return T("连接")
+            case .hosted: return T("托管")
+            case .tools: return T("工具")
+            case .logs: return T("日志")
+            }
+        }
+    }
+
     @objc private func showSettings() {
         if let window = settingsWindow {
             window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
-            Task {
-                await reprobeHostedDirs()
-                await loadHostedConfig()
-                await loadMessageHistory()
-                renderSettings()
-                renderMessageLog()
-                watchDirAuth()
-            }
+            reloadSettingsData()
             return
         }
-        // 720 宽：状态目录这类长路径放得下，说明文字也不用挤成三行。
-        let width: CGFloat = 720
-        // 更新区有三行开关 + 三条说明，700 时最后一条会被裁掉；托管目录下面又多了一行
-        // 按钮；再加「提示」区的标题与一行开关（约 70），806 已经放不下，统一给到 880。
-        let height: CGFloat = 880
+        // 640×540 是能放下最长一行说明、又不需要横向滚动的尺寸；太小会把卡片挤到滚动条下面。
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: width, height: height),
-            styleMask: [.titled, .closable],
+            contentRect: NSRect(x: 0, y: 0, width: 640, height: 540),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
         )
         window.title = appName + " " + T("设定")
         window.isReleasedWhenClosed = false
+        window.minSize = NSSize(width: 560, height: 460)
         window.center()
-
-        let tabs = NSTabView(frame: NSRect(x: 0, y: 0, width: width, height: height))
-        tabs.autoresizingMask = [.width, .height]
-        let general = NSTabViewItem(identifier: "general")
-        general.label = T("常规")
-        let settingsSize = NSSize(width: width, height: height - 40)
-        let (settingsContent, settingsHeight) = buildGeneralTab(size: settingsSize)
-        let settingsScroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: width, height: height - 40))
-        settingsScroll.hasVerticalScroller = true
-        settingsScroll.autohidesScrollers = true
-        settingsScroll.drawsBackground = false
-        settingsScroll.autoresizingMask = [.width, .height]
-        settingsContent.frame = NSRect(
-            x: 0, y: 0, width: width, height: max(settingsHeight, settingsSize.height)
-        )
-        settingsScroll.documentView = settingsContent
-        general.view = settingsScroll
-        let log = NSTabViewItem(identifier: "log")
-        log.label = T("日志")
-        log.view = buildLogTab(size: NSSize(width: width, height: height - 40))
-        tabs.addTabViewItem(general)
-        tabs.addTabViewItem(log)
-        window.contentView = tabs
+        window.contentView = buildSettingsContent()
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         settingsWindow = window
+        reloadSettingsData()
+    }
 
+    /// 打开设置页时拉一遍托管白名单、消息历史和目录授权状态。
+    private func reloadSettingsData() {
         Task {
             await reprobeHostedDirs()
             await loadHostedConfig()
@@ -1584,6 +1624,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         _ = try? await client.reprobeHostedDirs()
     }
 
+    /// 可选中复制的值文本：等宽给路径/房间号，普通字体给地址。
     private func valueLabel(_ text: String, mono: Bool = false) -> NSTextField {
         let label = NSTextField(labelWithString: text)
         label.font = mono ? .monospacedSystemFont(ofSize: 11.5, weight: .regular) : .systemFont(ofSize: 12.5)
@@ -1592,179 +1633,417 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return label
     }
 
-    /// 卡片式布局：每个分组是一块圆角背景，标题在卡片外；坐标从上往下累加（配合 `FlippedView`）。
-    /// 内容高度超过窗口时整页滚动。
-    private func buildGeneralTab(size: NSSize) -> (view: NSView, height: CGFloat) {
-        let view = FlippedView(frame: NSRect(x: 0, y: 0, width: size.width, height: size.height))
-        view.autoresizingMask = [.width]
-        let margin: CGFloat = 28
-        // 右侧留出滚动条的位置，否则状态目录这类长文本会被压在滚动条下面。
-        let rightInset: CGFloat = 28
-        let contentRight = size.width - rightInset
-        let cardWidth = contentRight - margin
-        let cardPad: CGFloat = 16
-        let labelWidth: CGFloat = 118
-        let valueX = cardPad + labelWidth + 16
-        let valueWidth = cardWidth - valueX - cardPad
-        var pageY: CGFloat = 20
-        var cardY: CGFloat = 12
-        var currentCard: DynamicCardView?
+    /// 顶部一个居中的分段控件 + 下面是当前 Tab 的页面；页面本身各自带滚动视图。
+    private func buildSettingsContent() -> NSView {
+        let container = NSView()
 
-        func pageTake(_ height: CGFloat, gap: CGFloat = 10) -> CGFloat {
-            let top = pageY
-            pageY += height + gap
-            return top
+        let segmented = NSSegmentedControl(
+            labels: SettingsTab.allCases.map(\.title),
+            trackingMode: .selectOne,
+            target: self,
+            action: #selector(selectSettingsTab(_:))
+        )
+        segmented.segmentStyle = .automatic
+        segmented.selectedSegment = SettingsTab.general.rawValue
+        segmented.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(segmented)
+
+        var pages: [NSView] = []
+        for tab in SettingsTab.allCases {
+            let page = tab == .logs ? buildLogPage() : buildFormPage(tab)
+            page.translatesAutoresizingMaskIntoConstraints = false
+            container.addSubview(page)
+            NSLayoutConstraint.activate([
+                page.topAnchor.constraint(equalTo: segmented.bottomAnchor, constant: 12),
+                page.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+                page.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+                page.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            ])
+            page.isHidden = tab != .general
+            pages.append(page)
         }
-        func cardTake(_ height: CGFloat, gap: CGFloat = 12) -> CGFloat {
-            let top = cardY
-            cardY += height + gap
-            return top
+
+        NSLayoutConstraint.activate([
+            segmented.centerXAnchor.constraint(equalTo: container.centerXAnchor),
+            segmented.topAnchor.constraint(equalTo: container.topAnchor, constant: 16),
+        ])
+
+        settingsSegmented = segmented
+        settingsPages = pages
+        return container
+    }
+
+    @objc private func selectSettingsTab(_ sender: NSSegmentedControl) {
+        let index = min(max(sender.selectedSegment, 0), settingsPages.count - 1)
+        for (offset, page) in settingsPages.enumerated() {
+            page.isHidden = offset != index
         }
-        /// 说明文字按实际换行高度排版，写死高度会把最后一行裁掉。
-        func measuredHeight(_ text: String, font: NSFont, width: CGFloat) -> CGFloat {
-            let storage = NSTextStorage(string: text, attributes: [.font: font])
-            let container = NSTextContainer(size: NSSize(width: width, height: .greatestFiniteMagnitude))
-            container.lineFragmentPadding = 0
-            let manager = NSLayoutManager()
-            manager.addTextContainer(container)
-            storage.addLayoutManager(manager)
-            manager.ensureLayout(for: container)
-            return ceil(manager.usedRect(for: container).height)
+        sender.selectedSegment = index
+    }
+
+    /// 表单页 = 滚动视图 + Flipped 文档视图 + 纵向 stack。
+    /// 文档视图宽度钉在 clipView 上，卡片四边因此永远完整可见，不会被右侧裁掉。
+    private func buildFormPage(_ tab: SettingsTab) -> NSView {
+        let scroll = DynamicLayerScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        // overlay 滚动条浮在内容上，不会挤占卡片宽度（否则右边框会被压住）。
+        scroll.scrollerStyle = .overlay
+        scroll.borderType = .noBorder
+        scroll.drawsBackground = false
+
+        let content = FlippedView()
+        content.translatesAutoresizingMaskIntoConstraints = false
+        scroll.documentView = content
+
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 14
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(stack)
+
+        NSLayoutConstraint.activate([
+            content.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
+            content.topAnchor.constraint(equalTo: scroll.contentView.topAnchor),
+            content.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor),
+            // 左右各留 20pt：卡片描边离滚动条与窗口边缘都还有余地。
+            stack.topAnchor.constraint(equalTo: content.topAnchor, constant: 18),
+            stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 20),
+            stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -20),
+            stack.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -20),
+        ])
+
+        switch tab {
+        case .general:
+            buildGeneralSection(stack)
+        case .connection:
+            buildConnectionSection(stack)
+        case .hosted:
+            buildHostedSection(stack)
+        case .tools:
+            buildToolsSection(stack)
+        case .logs:
+            break
         }
-        func finishSection() {
-            guard let card = currentCard else { return }
-            let height = cardY + cardPad - 4
-            card.frame = NSRect(x: margin, y: pageTake(height, gap: 20), width: cardWidth, height: height)
-            view.addSubview(card)
-            currentCard = nil
-        }
-        func section(_ title: String) {
-            finishSection()
+        return scroll
+    }
+
+    // MARK: - 设定页的通用排版
+
+    /// 把视图加进纵向 stack 并撑满一行宽度。
+    /// 纵向 stack 只能按 leading/centerX/trailing 对齐，宽度得自己钉；不钉的话
+    /// 卡片只会按内容收缩，右侧又会出现裁切。
+    private func addFullWidth(_ view: NSView, to stack: NSStackView) {
+        view.translatesAutoresizingMaskIntoConstraints = false
+        stack.addArrangedSubview(view)
+        view.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+    }
+
+    /// 一块卡片：标题排在卡片外，内容用纵向 stack 排，四边 16pt 内边距。
+    /// 返回卡片内部的 stack，调用方往里加行。
+    private func addSection(_ title: String?, to stack: NSStackView) -> NSStackView {
+        if let title, !title.isEmpty {
             let label = NSTextField(labelWithString: title)
             label.font = .systemFont(ofSize: 11, weight: .semibold)
             label.textColor = .secondaryLabelColor
-            label.frame = NSRect(x: margin + 2, y: pageTake(14, gap: 8), width: cardWidth, height: 14)
-            view.addSubview(label)
-            let box = DynamicCardView(frame: .zero)
-            box.wantsLayer = true
-            box.layer?.cornerRadius = 10
-            box.layer?.borderWidth = 1
-            box.applyLayerColors = { view in
-                view.effectiveAppearance.performAsCurrentDrawingAppearance {
-                    view.layer?.backgroundColor = self.cardBackground().cgColor
-                    view.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.55).cgColor
-                }
-            }
-            currentCard = box
-            cardY = 12
-        }
-        func row(_ caption: String, _ field: NSTextField, height: CGFloat = 20) {
-            guard let card = currentCard else { return }
-            let top = cardTake(height)
-            let label = NSTextField(labelWithString: caption)
-            label.font = .systemFont(ofSize: 12.5)
-            label.textColor = .secondaryLabelColor
-            label.alignment = .right
-            label.lineBreakMode = .byTruncatingTail
-            label.frame = NSRect(x: cardPad, y: top + 2, width: labelWidth, height: 16)
-            field.frame = NSRect(x: valueX, y: top, width: valueWidth, height: height)
-            card.addSubview(label)
-            card.addSubview(field)
-        }
-        func toggle(_ title: String, _ action: Selector) -> NSSwitch {
-            let card = currentCard!
-            let top = cardTake(24)
-            let label = NSTextField(labelWithString: title)
-            label.font = .systemFont(ofSize: 12.5)
-            label.lineBreakMode = .byTruncatingTail
-            label.frame = NSRect(x: cardPad, y: top + 4, width: cardWidth - cardPad * 2 - 52, height: 17)
-            card.addSubview(label)
-            let control = NSSwitch(frame: NSRect(x: cardWidth - cardPad - 38, y: top + 1, width: 38, height: 22))
-            control.target = self
-            control.action = action
-            card.addSubview(control)
-            return control
-        }
-        func hint(_ text: String) {
-            guard let card = currentCard else { return }
-            let width = cardWidth - valueX - cardPad
-            let font = NSFont.systemFont(ofSize: 11.5)
-            let height = max(measuredHeight(text, font: font, width: width - 4), 15)
-            let label = NSTextField(wrappingLabelWithString: text)
-            label.font = font
-            label.textColor = .secondaryLabelColor
-            label.maximumNumberOfLines = 0
-            label.usesSingleLineMode = false
-            label.lineBreakMode = .byWordWrapping
-            label.cell?.wraps = true
-            label.cell?.isScrollable = false
-            label.frame = NSRect(x: valueX, y: cardTake(height, gap: 10), width: width, height: height)
-            card.addSubview(label)
+            label.translatesAutoresizingMaskIntoConstraints = false
+            stack.addArrangedSubview(label)
+            stack.setCustomSpacing(8, after: label)
         }
 
-        // 顶部状态条：一个圆点 + 一行摘要，比一行纯文字更容易一眼看出好坏。
-        let pill = DynamicLayerView(frame: NSRect(x: margin, y: pageTake(40, gap: 22), width: cardWidth, height: 40))
-        pill.wantsLayer = true
-        pill.layer?.cornerRadius = 10
-        pill.layer?.borderWidth = 1
-        pill.applyLayerColors = { view in
+        let card = DynamicCardView()
+        card.translatesAutoresizingMaskIntoConstraints = false
+        card.wantsLayer = true
+        card.layer?.cornerRadius = 10
+        card.layer?.borderWidth = 1
+        card.applyLayerColors = { view in
             view.effectiveAppearance.performAsCurrentDrawingAppearance {
                 view.layer?.backgroundColor = self.cardBackground().cgColor
                 view.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.55).cgColor
             }
         }
-        let dot = DynamicLayerView(frame: NSRect(x: 16, y: 16, width: 8, height: 8))
+
+        let inner = NSStackView()
+        inner.orientation = .vertical
+        inner.alignment = .leading
+        inner.spacing = 12
+        inner.translatesAutoresizingMaskIntoConstraints = false
+        card.addSubview(inner)
+        NSLayoutConstraint.activate([
+            inner.topAnchor.constraint(equalTo: card.topAnchor, constant: 16),
+            inner.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 16),
+            inner.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -16),
+            inner.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -16),
+        ])
+        addFullWidth(card, to: stack)
+        // 卡片之后是下一节标题：6 + 8 = 14pt 的分节间距。
+        stack.setCustomSpacing(6, after: card)
+        return inner
+    }
+
+    /// 开关行：左侧「主标题 + 副标题」竖排，右侧开关垂直居中。
+    @discardableResult
+    private func addToggleRow(
+        to stack: NSStackView,
+        title: String,
+        subtitle: String?,
+        action: Selector
+    ) -> NSSwitch {
+        let row = NSView()
+        row.translatesAutoresizingMaskIntoConstraints = false
+
+        let titleLabel = NSTextField(labelWithString: title)
+        titleLabel.font = .systemFont(ofSize: 13, weight: .medium)
+        titleLabel.usesSingleLineMode = false
+        titleLabel.lineBreakMode = .byWordWrapping
+        titleLabel.maximumNumberOfLines = 0
+        titleLabel.cell?.wraps = true
+        titleLabel.cell?.isScrollable = false
+        titleLabel.setContentCompressionResistancePriority(.required, for: .vertical)
+        // 长标题（德语/法语尤其长）不能按「一整行」上报固有宽度，否则会把窗口顶宽。
+        titleLabel.preferredMaxLayoutWidth = 260
+
+        let text = NSStackView()
+        text.orientation = .vertical
+        text.alignment = .leading
+        text.spacing = 3
+        text.translatesAutoresizingMaskIntoConstraints = false
+        text.addArrangedSubview(titleLabel)
+        if let subtitle, !subtitle.isEmpty {
+            let detail = WrappingLabel(subtitle, size: 11, color: .secondaryLabelColor)
+            detail.translatesAutoresizingMaskIntoConstraints = false
+            text.addArrangedSubview(detail)
+        }
+        text.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        // 文字列得跟开关之间的可用宽度走：不再按固有宽度收缩，副标题才不会挤成窄条。
+        for child in text.arrangedSubviews {
+            child.widthAnchor.constraint(equalTo: text.widthAnchor).isActive = true
+        }
+
+        let toggle = NSSwitch()
+        toggle.translatesAutoresizingMaskIntoConstraints = false
+        toggle.target = self
+        toggle.action = action
+        toggle.setContentHuggingPriority(.required, for: .horizontal)
+        toggle.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        row.addSubview(text)
+        row.addSubview(toggle)
+        NSLayoutConstraint.activate([
+            text.topAnchor.constraint(equalTo: row.topAnchor),
+            text.leadingAnchor.constraint(equalTo: row.leadingAnchor),
+            text.bottomAnchor.constraint(equalTo: row.bottomAnchor),
+            text.trailingAnchor.constraint(equalTo: toggle.leadingAnchor, constant: -12),
+            toggle.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+            toggle.trailingAnchor.constraint(equalTo: row.trailingAnchor),
+            toggle.topAnchor.constraint(greaterThanOrEqualTo: row.topAnchor),
+            toggle.bottomAnchor.constraint(lessThanOrEqualTo: row.bottomAnchor),
+        ])
+        addFullWidth(row, to: stack)
+        return toggle
+    }
+
+    /// 键值行：左侧固定 92pt 的说明（右对齐），右侧是可选中复制的值；右侧可再放一个按钮。
+    private func addValueRow(
+        to stack: NSStackView,
+        caption: String,
+        field: NSTextField,
+        trailing: NSButton? = nil
+    ) {
+        let row = NSView()
+        row.translatesAutoresizingMaskIntoConstraints = false
+
+        let captionLabel = NSTextField(labelWithString: caption)
+        captionLabel.font = .systemFont(ofSize: 12)
+        captionLabel.textColor = .secondaryLabelColor
+        captionLabel.alignment = .right
+        captionLabel.lineBreakMode = .byClipping
+        captionLabel.translatesAutoresizingMaskIntoConstraints = false
+        captionLabel.setContentHuggingPriority(.required, for: .horizontal)
+
+        field.translatesAutoresizingMaskIntoConstraints = false
+        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        row.addSubview(captionLabel)
+        row.addSubview(field)
+        var constraints: [NSLayoutConstraint] = [
+            captionLabel.leadingAnchor.constraint(equalTo: row.leadingAnchor),
+            captionLabel.widthAnchor.constraint(equalToConstant: 92),
+            captionLabel.centerYAnchor.constraint(equalTo: field.centerYAnchor),
+            field.leadingAnchor.constraint(equalTo: captionLabel.trailingAnchor, constant: 12),
+            field.topAnchor.constraint(equalTo: row.topAnchor, constant: 1),
+            field.bottomAnchor.constraint(equalTo: row.bottomAnchor, constant: -1),
+        ]
+        if let trailing {
+            trailing.translatesAutoresizingMaskIntoConstraints = false
+            row.addSubview(trailing)
+            constraints += [
+                trailing.trailingAnchor.constraint(equalTo: row.trailingAnchor),
+                trailing.centerYAnchor.constraint(equalTo: field.centerYAnchor),
+                trailing.widthAnchor.constraint(equalToConstant: 66),
+                field.trailingAnchor.constraint(equalTo: trailing.leadingAnchor, constant: -12),
+            ]
+        } else {
+            constraints.append(field.trailingAnchor.constraint(equalTo: row.trailingAnchor))
+        }
+        NSLayoutConstraint.activate(constraints)
+        addFullWidth(row, to: stack)
+    }
+
+    /// 说明文字：整行宽度、自动换行、高度由内容撑开。
+    private func addHintRow(to stack: NSStackView, _ text: String) {
+        let label = WrappingLabel(text, size: 11.5, color: .secondaryLabelColor)
+        addFullWidth(label, to: stack)
+    }
+
+    private func addSeparator(to stack: NSStackView) {
+        let line = NSBox()
+        line.boxType = .separator
+        addFullWidth(line, to: stack)
+        line.heightAnchor.constraint(equalToConstant: 1).isActive = true
+    }
+
+    /// 一排按钮：靠左排，不随卡片宽度拉伸。
+    private func addButtonRow(to stack: NSStackView, _ buttons: [NSButton]) {
+        let row = NSView()
+        row.translatesAutoresizingMaskIntoConstraints = false
+        var previous: NSView?
+        var constraints: [NSLayoutConstraint] = []
+        for button in buttons {
+            button.translatesAutoresizingMaskIntoConstraints = false
+            button.bezelStyle = .rounded
+            button.controlSize = .small
+            button.font = .systemFont(ofSize: 11.5)
+            button.setContentHuggingPriority(.required, for: .horizontal)
+            row.addSubview(button)
+            constraints.append(button.centerYAnchor.constraint(equalTo: row.centerYAnchor))
+            constraints.append(button.topAnchor.constraint(equalTo: row.topAnchor, constant: 1))
+            constraints.append(button.bottomAnchor.constraint(equalTo: row.bottomAnchor, constant: -1))
+            if let previous {
+                constraints.append(button.leadingAnchor.constraint(equalTo: previous.trailingAnchor, constant: 8))
+            } else {
+                constraints.append(button.leadingAnchor.constraint(equalTo: row.leadingAnchor))
+            }
+            previous = button
+        }
+        if let last = previous {
+            constraints.append(last.trailingAnchor.constraint(lessThanOrEqualTo: row.trailingAnchor))
+        }
+        NSLayoutConstraint.activate(constraints)
+        addFullWidth(row, to: stack)
+    }
+
+    // MARK: - 各 Tab 的内容
+
+    private func buildGeneralSection(_ stack: NSStackView) {
+        // 顶部状态：一个圆点 + 主机名/版本/中继状态。
+        let statusRow = addSection(nil, to: stack)
+        let row = NSView()
+        row.translatesAutoresizingMaskIntoConstraints = false
+        let dot = DynamicLayerView()
         dot.wantsLayer = true
         dot.layer?.cornerRadius = 4
+        dot.translatesAutoresizingMaskIntoConstraints = false
         dot.applyLayerColors = { view in
             view.effectiveAppearance.performAsCurrentDrawingAppearance {
                 view.layer?.backgroundColor = self.settingsStatusColor.cgColor
             }
         }
-        pill.addSubview(dot)
-        let status = NSTextField(labelWithString: "…")
-        status.font = .systemFont(ofSize: 12.5, weight: .medium)
-        status.lineBreakMode = .byTruncatingTail
-        status.frame = NSRect(x: 32, y: 12, width: pill.frame.width - 48, height: 16)
-        pill.addSubview(status)
-        view.addSubview(pill)
+        let label = NSTextField(labelWithString: "…")
+        label.font = .systemFont(ofSize: 12.5, weight: .medium)
+        label.lineBreakMode = .byTruncatingMiddle
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        row.addSubview(dot)
+        row.addSubview(label)
+        NSLayoutConstraint.activate([
+            dot.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: 1),
+            dot.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+            dot.widthAnchor.constraint(equalToConstant: 8),
+            dot.heightAnchor.constraint(equalToConstant: 8),
+            label.leadingAnchor.constraint(equalTo: dot.trailingAnchor, constant: 10),
+            label.trailingAnchor.constraint(equalTo: row.trailingAnchor),
+            label.topAnchor.constraint(equalTo: row.topAnchor),
+            label.bottomAnchor.constraint(equalTo: row.bottomAnchor),
+        ])
+        addFullWidth(row, to: statusRow)
         settingsStatusDot = dot
-        settingsStatusLabel = status
+        settingsStatusLabel = label
 
-        section(T("连接"))
+        let general = addSection(T("通用"), to: stack)
+        settingsPreventSleepSwitch = addToggleRow(
+            to: general,
+            title: T("阻止系统休眠"),
+            subtitle: T("阻止整台 Mac 空闲睡眠，云端定时任务与远程会话不会因休眠中断；屏幕仍可照常熄灭。"),
+            action: #selector(togglePreventSleep(_:))
+        )
+        addSeparator(to: general)
+
+        settingsAutoUpdateSwitch = addToggleRow(
+            to: general,
+            title: T("自动更新（每 10 分钟检查，有新版本直接装）"),
+            subtitle: T("有新版本直接下载替换并重启，正在配对时跳过；关掉后只在菜单手动检查。"),
+            action: #selector(toggleAutoUpdate(_:))
+        )
+        if Updater.currentVersionIsPrerelease && !Updater.isPreviewInstall {
+            addSeparator(to: general)
+            settingsReleaseUpgradeSwitch = addToggleRow(
+                to: general,
+                title: T("允许升级到正式版（默认关，只升 rc）"),
+                subtitle: TF(T("装在预览版 v%@：关着只升 rc；勾选后正式版也会提示并安装。"), Updater.currentVersion),
+                action: #selector(toggleAllowReleaseUpgrade(_:))
+            )
+        }
+        addSeparator(to: general)
+
+        settingsMessageBubbleSwitch = addToggleRow(
+            to: general,
+            title: T("新消息气泡（网页发来消息时在状态图标下弹一下）"),
+            subtitle: nil,
+            action: #selector(toggleMessageBubble(_:))
+        )
+    }
+
+    private func buildConnectionSection(_ stack: NSStackView) {
+        let connection = addSection(T("连接"), to: stack)
         settingsRelayLabel = valueLabel("…")
-        row(T("中继"), settingsRelayLabel!)
+        addValueRow(to: connection, caption: T("中继"), field: settingsRelayLabel!)
+        addSeparator(to: connection)
         settingsRoomLabel = valueLabel("…", mono: true)
-        row(T("房间号"), settingsRoomLabel!)
+        addValueRow(to: connection, caption: T("房间号"), field: settingsRoomLabel!)
+        addSeparator(to: connection)
         settingsStateDirLabel = valueLabel("…", mono: true)
-        row(T("状态目录"), settingsStateDirLabel!)
+        addValueRow(to: connection, caption: T("状态目录"), field: settingsStateDirLabel!)
 
-        section(T("管理端口"))
+        let port = addSection(T("管理端口"), to: stack)
         settingsPortLabel = valueLabel("…", mono: true)
-        row(T("本机接口"), settingsPortLabel!)
         let portButton = NSButton(title: T("修改…"), target: self, action: #selector(changePort))
         portButton.bezelStyle = .rounded
         portButton.controlSize = .small
         portButton.font = .systemFont(ofSize: 11.5)
-        if let portLabel = settingsPortLabel {
-            portLabel.frame.size.width = max(60, valueWidth - 76)
-            portButton.frame = NSRect(x: cardWidth - cardPad - 66, y: portLabel.frame.origin.y - 1, width: 66, height: 22)
-            currentCard?.addSubview(portButton)
-        }
+        addValueRow(to: port, caption: T("本机接口"), field: settingsPortLabel!, trailing: portButton)
+        addHintRow(to: port, T("只监听本机回环地址（127.0.0.1）；网页、命令行和菜单栏都通过它操作 Bridge。"))
+    }
 
-        section(T("托管会话"))
-        settingsBypassSwitch = toggle(T("允许 bypassPermissions（跳过权限确认）"), #selector(toggleBypass(_:)))
-        hint(T("打开后网页可以给托管会话选 bypassPermissions，不再逐条询问权限。只在你信任远端操作时打开。"))
+    private func buildHostedSection(_ stack: NSStackView) {
+        let hosted = addSection(T("托管会话"), to: stack)
+        settingsBypassSwitch = addToggleRow(
+            to: hosted,
+            title: T("允许 bypassPermissions（跳过权限确认）"),
+            subtitle: T("打开后网页可以给托管会话选 bypassPermissions，不再逐条询问权限。只在你信任远端操作时打开。"),
+            action: #selector(toggleBypass(_:))
+        )
+        addSeparator(to: hosted)
+
         // 白名单只能在这台机器上改：远程设备连「加目录」的入口都没有。
         let dirsCaption = NSTextField(labelWithString: T("托管目录"))
-        dirsCaption.font = .systemFont(ofSize: 12.5)
-        dirsCaption.textColor = .secondaryLabelColor
-        dirsCaption.alignment = .right
-        dirsCaption.lineBreakMode = .byTruncatingTail
-        let dirsTop = cardTake(96)
-        dirsCaption.frame = NSRect(x: cardPad, y: dirsTop + 2, width: labelWidth, height: 16)
-        currentCard?.addSubview(dirsCaption)
-        let dirsScroll = DynamicLayerScrollView(frame: NSRect(x: valueX, y: dirsTop, width: valueWidth, height: 96))
+        dirsCaption.font = .systemFont(ofSize: 13, weight: .medium)
+        dirsCaption.translatesAutoresizingMaskIntoConstraints = false
+        hosted.addArrangedSubview(dirsCaption)
+
+        let dirsScroll = DynamicLayerScrollView()
+        dirsScroll.translatesAutoresizingMaskIntoConstraints = false
         dirsScroll.hasVerticalScroller = true
         dirsScroll.autohidesScrollers = true
         dirsScroll.scrollerStyle = .overlay
@@ -1780,48 +2059,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
         dirsScroll.applyLayerColors?(dirsScroll)
-        let dirsDoc = FlippedView(frame: NSRect(x: 0, y: 0, width: valueWidth, height: 96))
+        // 列表本身用 frame 排版（行的数量是动态的），高度固定成 4 行左右。
+        let dirsDoc = FlippedView(frame: NSRect(x: 0, y: 0, width: 200, height: 120))
         dirsDoc.autoresizingMask = [.width]
         dirsScroll.documentView = dirsDoc
-        currentCard?.addSubview(dirsScroll)
+        addFullWidth(dirsScroll, to: hosted)
+        dirsScroll.heightAnchor.constraint(equalToConstant: 120).isActive = true
         settingsDirsDoc = dirsDoc
-        let dirButtonsY = cardTake(24, gap: 10)
+        settingsDirsScroll = dirsScroll
+
         let addDir = NSButton(title: T("添加目录…"), target: self, action: #selector(addHostedDir))
-        addDir.bezelStyle = .rounded
-        addDir.controlSize = .small
-        addDir.font = .systemFont(ofSize: 11.5)
-        addDir.frame = NSRect(x: valueX, y: dirButtonsY, width: 96, height: 22)
-        currentCard?.addSubview(addDir)
-        settingsAddDirButton = addDir
         let importDirs = NSButton(title: T("导入现有工程目录"), target: self, action: #selector(importHostedDirs))
-        importDirs.bezelStyle = .rounded
-        importDirs.controlSize = .small
-        importDirs.font = .systemFont(ofSize: 11.5)
-        importDirs.frame = NSRect(x: valueX + 104, y: dirButtonsY, width: 142, height: 22)
-        currentCard?.addSubview(importDirs)
+        addButtonRow(to: hosted, [addDir, importDirs])
+        settingsAddDirButton = addDir
         settingsImportDirsButton = importDirs
+
+        addSeparator(to: hosted)
         settingsIdleLabel = valueLabel("…")
-        row(T("空闲超时"), settingsIdleLabel!)
+        addValueRow(to: hosted, caption: T("空闲超时"), field: settingsIdleLabel!)
+    }
 
-        section(T("远程工具"))
-        settingsFilesSwitch = toggle(T("文件浏览（只读，仅当前项目目录）"), #selector(toggleFiles(_:)))
-        settingsTerminalSwitch = toggle(T("命令执行（可写，可访问整台机器）"), #selector(toggleTerminal(_:)))
-        settingsExpiryReminderSwitch = toggle(T("到期前 30 分钟提醒"), #selector(toggleExpiryReminder(_:)))
-        hint(T("开关立即生效；菜单里的「开启 1 / 8 / 24 小时」只是加个自动关闭的时限。勾选提醒后，自动关闭前 30 分钟会发一条系统通知。"))
-
-        section(T("提示"))
-        settingsMessageBubbleSwitch = toggle(T("新消息气泡（网页发来消息时在状态图标下弹一下）"), #selector(toggleMessageBubble(_:)))
-
-        section(T("更新"))
-        settingsAutoUpdateSwitch = toggle(T("自动更新（每 10 分钟检查，有新版本直接装）"), #selector(toggleAutoUpdate(_:)))
-        hint(T("有新版本直接下载替换并重启，正在配对时跳过；关掉后只在菜单手动检查。"))
-        if Updater.currentVersionIsPrerelease && !Updater.isPreviewInstall {
-            settingsReleaseUpgradeSwitch = toggle(T("允许升级到正式版（默认关，只升 rc）"), #selector(toggleAllowReleaseUpgrade(_:)))
-            hint(TF(T("装在预览版 v%@：关着只升 rc；勾选后正式版也会提示并安装。"), Updater.currentVersion))
-        }
-        finishSection()
-
-        return (view, pageY + 8)
+    private func buildToolsSection(_ stack: NSStackView) {
+        let tools = addSection(T("远程工具"), to: stack)
+        settingsFilesSwitch = addToggleRow(
+            to: tools,
+            title: T("文件浏览（只读，仅当前项目目录）"),
+            subtitle: nil,
+            action: #selector(toggleFiles(_:))
+        )
+        addSeparator(to: tools)
+        settingsTerminalSwitch = addToggleRow(
+            to: tools,
+            title: T("命令执行（可写，可访问整台机器）"),
+            subtitle: nil,
+            action: #selector(toggleTerminal(_:))
+        )
+        addSeparator(to: tools)
+        settingsExpiryReminderSwitch = addToggleRow(
+            to: tools,
+            title: T("到期前 30 分钟提醒"),
+            subtitle: nil,
+            action: #selector(toggleExpiryReminder(_:))
+        )
+        addHintRow(
+            to: tools,
+            T("开关立即生效；菜单里的「开启 1 / 8 / 24 小时」只是加个自动关闭的时限。勾选提醒后，自动关闭前 30 分钟会发一条系统通知。")
+        )
     }
 
     /// 卡片的底色：浅色下用白，深色下比窗口背景亮一档，否则卡片和背景糊在一起只剩边框。
@@ -1833,13 +2116,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func buildLogTab(size: NSSize) -> NSView {
-        let view = NSView(frame: NSRect(x: 0, y: 0, width: size.width, height: size.height))
-        view.autoresizingMask = [.width, .height]
-        let margin: CGFloat = 24
+    /// 日志页：搜索框 + 计数 + 表格，全部 Auto Layout，窗口缩放时不破版。
+    private func buildLogPage() -> NSView {
+        let view = NSView()
 
-        let search = NSSearchField(frame: NSRect(x: margin, y: size.height - 44, width: size.width - margin * 2 - 92, height: 24))
-        search.autoresizingMask = [.width]
+        let search = NSSearchField()
+        search.translatesAutoresizingMaskIntoConstraints = false
         search.placeholderString = T("按设备、工程、agent 或内容过滤")
         search.sendsSearchStringImmediately = true
         search.target = self
@@ -1851,14 +2133,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         count.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         count.textColor = .secondaryLabelColor
         count.alignment = .right
-        count.frame = NSRect(x: size.width - margin - 80, y: size.height - 40, width: 80, height: 14)
-        count.autoresizingMask = [.minXMargin]
+        count.translatesAutoresizingMaskIntoConstraints = false
+        count.setContentHuggingPriority(.required, for: .horizontal)
         view.addSubview(count)
         settingsCountLabel = count
 
-        let scroll = DynamicLayerScrollView(frame: NSRect(x: margin, y: margin, width: size.width - margin * 2, height: size.height - 44 - margin))
-        scroll.autoresizingMask = [.width, .height]
+        let scroll = DynamicLayerScrollView()
+        scroll.translatesAutoresizingMaskIntoConstraints = false
         scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.scrollerStyle = .overlay
         scroll.borderType = .noBorder
         scroll.wantsLayer = true
         scroll.layer?.cornerRadius = 8
@@ -1877,6 +2161,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         table.usesAlternatingRowBackgroundColors = true
         table.allowsColumnResizing = true
         table.allowsEmptySelection = true
+        table.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
+        table.autoresizingMask = [.width]
         table.dataSource = self
         table.delegate = self
         table.headerView = NSTableHeaderView()
@@ -1903,13 +2189,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         empty.font = .systemFont(ofSize: 12)
         empty.textColor = .tertiaryLabelColor
         empty.alignment = .center
-        empty.frame = NSRect(x: margin, y: scroll.frame.midY - 8, width: size.width - margin * 2, height: 16)
-        empty.autoresizingMask = [.width]
+        empty.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(empty)
         settingsEmptyLabel = empty
+
+        NSLayoutConstraint.activate([
+            search.topAnchor.constraint(equalTo: view.topAnchor, constant: 18),
+            search.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 20),
+            search.trailingAnchor.constraint(equalTo: count.leadingAnchor, constant: -12),
+            count.centerYAnchor.constraint(equalTo: search.centerYAnchor),
+            count.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -20),
+            count.widthAnchor.constraint(greaterThanOrEqualToConstant: 56),
+            scroll.topAnchor.constraint(equalTo: search.bottomAnchor, constant: 12),
+            scroll.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 20),
+            scroll.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -20),
+            scroll.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -20),
+            empty.centerXAnchor.constraint(equalTo: scroll.centerXAnchor),
+            empty.centerYAnchor.constraint(equalTo: scroll.centerYAnchor),
+            empty.leadingAnchor.constraint(greaterThanOrEqualTo: scroll.leadingAnchor),
+            empty.trailingAnchor.constraint(lessThanOrEqualTo: scroll.trailingAnchor),
+        ])
         return view
     }
-
     private func loadHostedConfig() async {
         guard reachable else {
             hostedConfig = nil
@@ -1953,6 +2254,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         settingsTerminalSwitch?.isEnabled = reachable
         settingsExpiryReminderSwitch?.state = expiryReminderEnabled ? .on : .off
         settingsMessageBubbleSwitch?.state = messageBubbleEnabled ? .on : .off
+        settingsPreventSleepSwitch?.state = preventSystemSleep ? .on : .off
         settingsAutoUpdateSwitch?.state = autoUpdateEnabled ? .on : .off
         settingsReleaseUpgradeSwitch?.state = Updater.allowsReleaseUpgrade ? .on : .off
 
@@ -2018,7 +2320,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func renderHostedDirs(_ dirs: [HostedDir]?) {
         guard let doc = settingsDirsDoc else { return }
         for sub in doc.subviews { sub.removeFromSuperview() }
-        let width = doc.superview?.bounds.width ?? doc.frame.width
+        // 列表用 frame 排版：宽度取滚动区实际宽度，取不到时退回滚动视图宽度，
+        // 避免首帧（尚未布局）把行宽算成 0。
+        let clipWidth = doc.superview?.bounds.width ?? 0
+        let width = clipWidth > 1 ? clipWidth : (settingsDirsScroll?.contentSize.width ?? 260)
         doc.frame.size.width = width
         let rowHeight: CGFloat = 30
         let home = FileManager.default.homeDirectoryForCurrentUser.path
@@ -2235,6 +2540,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         messageBubbleEnabled = sender.state == .on
         // 正在显示的那一个也一起收掉，否则开关看着像没生效。
         if sender.state == .off { dismissBubble() }
+    }
+
+    /// 电源断言失败（极少见：被企业策略或第三方电源管理工具拦）时把开关回退，
+    /// 不能让界面显示「已开启」而实际没有保住。
+    @objc private func togglePreventSleep(_ sender: NSSwitch) {
+        let enabled = sender.state == .on
+        preventSystemSleep = enabled
+        guard !sleepAssertion.apply(enabled) else { return }
+        preventSystemSleep = false
+        sender.state = .off
+        alert(T("无法阻止系统休眠"), T("系统拒绍了电源断言（IOPMAssertion）。可能被企业策略或其它电源管理工具限制。"))
+    }
+
+    /// 退出时一定要放掉断言，否则「阻止休眠」会跟着进程留在系统里。
+    func applicationWillTerminate(_ notification: Notification) {
+        sleepAssertion.release()
     }
 
     private func requestNotificationPermission() {
