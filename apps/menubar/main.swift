@@ -2550,7 +2550,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard !sleepAssertion.apply(enabled) else { return }
         preventSystemSleep = false
         sender.state = .off
-        alert(T("无法阻止系统休眠"), T("系统拒绍了电源断言（IOPMAssertion）。可能被企业策略或其它电源管理工具限制。"))
+        alert(T("无法阻止系统休眠"), T("系统拒绝了电源断言（IOPMAssertion）。可能被企业策略或其它电源管理工具限制。"))
     }
 
     /// 退出时一定要放掉断言，否则「阻止休眠」会跟着进程留在系统里。
