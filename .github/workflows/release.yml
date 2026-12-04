@@ -50,9 +50,10 @@ jobs:
 
       - run: npm ci
 
-      - run: rustup target add wasm32-unknown-unknown
-
-      - run: npm run build:wasm -w @craftstead/crypto
+      # wasm 已入库并钉死 sha256（packages/crypto/src/node.ts）：这里只校验完整性，
+      # 不再用 runner 的 rustc 现场重编——工具链版本一漂移，产物哈希就变，钉死值随之失配。
+      - name: 校验入库的 noise.wasm 完整性
+        run: node packages/crypto/scripts/check-wasm.mjs
 
       - run: npm run build
 
@@ -100,6 +101,19 @@ jobs:
           AGENT_BRIDGE_HOME="$RUNNER_TEMP/state" \
             "$outside/Contents/Resources/node/bin/node" \
             "$outside/Contents/Resources/bridge/apps/bridge/dist/main.js" info
+
+          # 进 DMG 的那份 wasm 必须在发版前真实加载一次：dist/node.js 从 ../wasm/noise.wasm
+          # 读字节、比对钉死的 sha256 与字节数之后才 instantiate。用 bundle 自带的 node 跑
+          # 一遍，免得再出现「DMG 里是另一份 wasm、用户启动才报 wasm_integrity_failed」。
+          "$outside/Contents/Resources/node/bin/node" --input-type=module -e '
+            const { pathToFileURL } = await import("node:url");
+            const entry = pathToFileURL(process.argv[1]).href;
+            const { loadNoiseNode } = await import(entry);
+            const noise = await loadNoiseNode();
+            const { publicKey } = noise.generateKeyPair();
+            if (publicKey.length !== 32) throw new Error("gen_keypair 返回的公开钥长度异常");
+            console.log("wasm 完整性校验通过：loadNoiseNode + generateKeyPair ok");
+          ' "$outside/Contents/Resources/bridge/node_modules/@craftstead/crypto/dist/node.js"
 
       - name: 签名（配置了证书时）
         id: sign

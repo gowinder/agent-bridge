@@ -76,9 +76,13 @@ supervisor: it starts and stops the daemon, stores the admin port, and exposes
 
 All primitives live in `packages/crypto`. Noise is implemented by Rust
 [`snow`](https://github.com/mcginty/snow) `0.9.6`, compiled to
-`wasm32-unknown-unknown` (`packages/crypto/wasm/noise.wasm`, build with
-`npm run build:wasm -w @craftstead/crypto`). The WASM module is gitignored, so
-a developer must build it before the daemon or the web client can pair.
+`wasm32-unknown-unknown` (`packages/crypto/wasm/noise.wasm`). The compiled
+module is committed and its SHA-256 plus byte length are pinned in
+`packages/crypto/src/node.ts`, so a fresh clone needs no Rust toolchain: the
+daemon and the web client load the committed file and fail closed if it does
+not match the pin. `npm run build:wasm -w @craftstead/crypto` is only for
+intentionally rebuilding it — rebuilding also means updating the pin in the
+same commit.
 
 ### 3.1 Handshake patterns
 
@@ -799,8 +803,10 @@ invite had not already been used, and that the confirmation code matched on both
 sides.
 
 **Pairing works but every request fails**
-`wasm/noise.wasm` missing in a source build: run
-`npm run build:wasm -w @craftstead/crypto` and rebuild.
+`wasm/noise.wasm` missing or damaged in the working tree: it is committed, so
+restore it with `git checkout -- packages/crypto/wasm/noise.wasm` and rebuild.
+Do not rebuild it with `build:wasm` to "fix" this — a differently compiled
+module fails the pinned integrity check.
 
 **The vault keeps asking for the password**
 The 30-minute unlock window expired, or `localStorage` was cleared. If the
