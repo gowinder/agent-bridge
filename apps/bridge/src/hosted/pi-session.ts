@@ -296,7 +296,7 @@ export class PiSession {
       if (blocks.length === 0) {
         if (stopReason === "error") {
           const detail = typeof message["errorMessage"] === "string" ? message["errorMessage"] : "未知错误";
-          this.handlers.system(`pi 这一轮出错：${detail}`);
+          this.handlers.system(`pi 这一轮出错：${friendlyPiError(detail)}`);
         }
         return;
       }
@@ -396,6 +396,19 @@ export class PiSession {
     this.writeLine(JSON.stringify({ id, type, ...extra }));
     return id;
   }
+}
+
+/**
+ * provider 的登录凭据失效时，pi 原样抛的是 401 的 JSON，用户看不出该做什么。
+ * 认得出是 OAuth 续期被拒就换成可执行的那一句（重新登录命令 + 历史不受影响）。
+ */
+export function friendlyPiError(detail: string): string {
+  const text = detail.trim();
+  const expired = /OAuth refresh failed|invalid_refresh_token|Please try signing in again/i.test(text);
+  if (!expired) return detail;
+  const provider = /OAuth refresh failed for ([A-Za-z0-9._-]+)/i.exec(text)?.[1] ?? "";
+  const target = provider || "<provider>";
+  return `pi 的 ${target} 登录凭据已失效（续期被 token 端点拒绝）。在终端执行 \`pi auth login ${target}\` 重新登录后重发这条消息；会话历史不受影响。还报错就先 \`pi auth logout ${target}\` 再登录。Codex 桌面版与 pi 各存一份凭据，两边刷新会互相挤掉，重登 pi 不影响桌面版。`;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
