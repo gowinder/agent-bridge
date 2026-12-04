@@ -97,15 +97,13 @@ Run everything from the repository root — in the workspace `apps/mcp` imports
 git clone https://github.com/gowinder/agent-bridge.git
 cd agent-bridge
 npm ci
-npm run build:wasm -w @craftstead/crypto   # Rust Noise module → packages/crypto/wasm/noise.wasm
 npm run build                              # tsc -b across all workspaces
 ```
 
-`build:wasm` needs a Rust toolchain with the wasm target:
-
-```sh
-rustup target add wasm32-unknown-unknown
-```
+The wasm is committed at `packages/crypto/wasm/noise.wasm`, so a clone needs no
+Rust toolchain. Only an intentional rebuild of the Rust source requires one
+(`rustup target add wasm32-unknown-unknown`, then
+`npm run build:wasm -w @craftstead/crypto`).
 
 ⚠️ `@craftstead/crypto` pins the SHA-256 (and byte length) of the wasm it loads at
 startup (`packages/crypto/src/node.ts`), so a locally rebuilt wasm that differs
@@ -114,14 +112,13 @@ design (SECURITY-AUDIT-FULL C-1), not a bug. Either use the exact build the pin
 was taken from, or update `NOISE_WASM_SHA256` / `NOISE_WASM_BYTES` together with
 the wasm in the same commit (`sha256sum packages/crypto/wasm/noise.wasm`).
 
-`packages/crypto/wasm/*.wasm` is gitignored, so a fresh clone has no
-`noise.wasm` and the MCP server fails with `wasm_unavailable`. If you cannot
-build it, take the identical file from an installed Agent Bridge release and
-drop it in place:
+The committed `noise.wasm` is the only file tracked under
+`packages/crypto/wasm/`; other `.wasm` files there stay gitignored. If your
+working tree is missing it (`wasm_unavailable`), restore it from git rather than
+recompiling:
 
 ```sh
-cp "/Applications/AgentBridge.app/Contents/Resources/bridge/node_modules/@craftstead/crypto/wasm/noise.wasm" \
-   packages/crypto/wasm/noise.wasm
+git checkout -- packages/crypto/wasm/noise.wasm
 ```
 
 (Copy it out of the released DMG the same way if the app is not in
@@ -570,9 +567,10 @@ lists what is. Ask the owner to add it in the menu bar app's settings
 hosted sessions are turned off entirely on the Mac.
 
 **`wasm_unavailable`.**
-`packages/crypto/wasm/noise.wasm` is missing. Run
-`npm run build:wasm -w @craftstead/crypto`, or copy the file out of an installed
-Agent Bridge bundle (see [Install](#install)).
+`packages/crypto/wasm/noise.wasm` is missing from the working tree. It is
+committed, so restore it with
+`git checkout -- packages/crypto/wasm/noise.wasm` (see [Install](#install)).
+Do not substitute a locally rebuilt wasm: it fails the pinned check below.
 
 **`wasm_integrity_failed`.**
 The wasm is present but its SHA-256 does not match the value pinned in

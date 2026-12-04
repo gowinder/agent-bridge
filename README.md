@@ -129,17 +129,17 @@ xattr -dr com.apple.quarantine /Applications/AgentBridge.app
 git clone https://github.com/gowinder/agent-bridge.git
 cd agent-bridge
 npm ci
-npm run build:wasm -w @craftstead/crypto   # Rust Noise module → packages/crypto/wasm/noise.wasm
 npm run build           # tsc -b across all workspaces
 npm run check           # type check, including the web client
 npm test                # build + node:test suite
 ```
 
-`build:wasm` needs a Rust toolchain with the `wasm32-unknown-unknown` target:
-
-```sh
-rustup target add wasm32-unknown-unknown
-```
+The Noise module (`packages/crypto/wasm/noise.wasm`) is committed and pinned by
+SHA-256 in `packages/crypto/src/node.ts`, so `npm ci` plus `npm run build` is
+enough — no Rust toolchain required. Only if you intentionally change the Rust
+source do you need one (`rustup target add wasm32-unknown-unknown`) to run
+`npm run build:wasm -w @craftstead/crypto`; then update the pin in `src/node.ts`
+and commit the new wasm in the same commit.
 
 Then either run the daemon directly (`npm run bridge -- <command>`) or build the menu bar app with `npm run menubar` (add `AGENT_BRIDGE_ARCHS="arm64 x86_64"` for a universal binary).
 
