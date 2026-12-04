@@ -7,6 +7,8 @@ dist/
 .DS_Store
 apps/bridge/config/
 packages/crypto/wasm/*.wasm
+# 例外：这一份 wasm 已经入库并钉死 sha256（src/node.ts），CI 不再现场重编覆盖。
+!packages/crypto/wasm/noise.wasm
 packages/crypto/native/target/
 packages/crypto/native/.cargo-home/
 .cargo-home/
