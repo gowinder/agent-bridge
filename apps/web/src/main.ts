@@ -313,6 +313,8 @@ let hostedDraft: {
   piThinking: string;
   /** 子代理的思考等级（`subagents.defaultThinking`）；空串表示跟随 pi 设置。 */
   subagentThinking: string;
+  /** codex 会话要接管的已有线程 id；空串表示新建线程。 */
+  threadId: string;
 } | null = null;
 /**
  * 上一次新建托管会话时用的选项，存在 Bridge 的 hosted.json 里（换浏览器也在），
@@ -2157,6 +2159,7 @@ function agentLabel(kind: string, hostedAgent?: HostedAgent): string {
   if (kind === "hosted") {
     // 托管会话的 kind 只说明「由 Bridge 托管」，具体引擎藏在 hostedAgent 里。
     if (hostedAgent === "pi") return tr("pi 托管");
+    if (hostedAgent === "codex-appserver") return tr("Codex 托管");
     if (hostedAgent === "claude") return tr("Claude 托管");
     return tr("托管");
   }
@@ -3656,6 +3659,7 @@ function agentMark(kind: SessionSummary["kind"] | AppInfo["kind"], hostedAgent?:
   // 托管会话按实际引擎显示，别再一律当成 Claude Code。
   if (kind === "hosted") {
     if (hostedAgent === "pi") return "PI";
+    if (hostedAgent === "codex-appserver") return "CX";
     if (hostedAgent === "claude") return "CC";
     return "BH";
   }
@@ -4469,6 +4473,7 @@ function renderSessions(route: Route & { level: "sessions" }): void {
         subagentModel: last?.subagentModel ?? "",
         piThinking: last?.piThinking ?? "",
         subagentThinking: last?.subagentThinking ?? "",
+        threadId: "",
       };
       panelHost.replaceChildren(hostedCreatePanel(project, hostedDraft));
     }
@@ -4748,6 +4753,7 @@ function hostedCreatePanel(
     subagentModel: string;
     piThinking: string;
     subagentThinking: string;
+    threadId: string;
   },
 ): HTMLElement {
   const form = el("form", { className: "panel hosted-create" });
@@ -4809,6 +4815,25 @@ function hostedCreatePanel(
   let piModelList: ModelOption[] = [];
   const optionsHint = el("p", { className: "hint", text: tr("正在读取本机 CLI 支持的模型与思考程度…") });
   const effortHint = el("p", { className: "hint", text: tr("思考程度越高，回答更细致，但更慢也更费额度。") });
+  // codex 可以接管一条已有线程（例如 Codex 桌面 app 建的）：填线程 id 就续聊，不新建。
+  const threadId = el("input", {
+    className: "input mono",
+    attrs: {
+      type: "text",
+      placeholder: tr("已有的 codex threadId（可选）"),
+      spellcheck: "false",
+      autocomplete: "off",
+      "aria-label": tr("codex 线程 id"),
+    },
+  });
+  threadId.value = draft.threadId;
+  threadId.addEventListener("input", () => {
+    draft.threadId = threadId.value;
+  });
+  const threadIdField = el("label", { className: "field" }, [
+    el("span", { text: tr("接管已有线程（可选）") }),
+    threadId,
+  ]);
   const title = el("input", {
     className: "input",
     attrs: { type: "text", placeholder: tr("标题（可选）"), maxlength: "60" },
@@ -4886,16 +4911,19 @@ function hostedCreatePanel(
     submit.disabled = true;
     status.classList.remove("error");
     const piSelected = draft.agent === "pi";
-    status.textContent = tr(`正在启动 {0}…`, piSelected ? "pi" : "Claude Code");
+    const codexSelected = draft.agent === "codex-appserver";
+    status.textContent = tr(`正在启动 {0}…`, piSelected ? "pi" : codexSelected ? "Codex" : "Claude Code");
     const permissionMode = (mode.value || "manual") as HostedPermissionMode;
     const extraArgs = loadHostedArgPrefs().filter((item) => item.enabled).map((item) => item.value);
-    const chosenModel = piSelected ? draft.piModel.trim() : model.value.trim();
+    // codex 的模型跟随本机 codex 配置：模型下拉是 Claude 的目录，别把它带进去。
+    const chosenModel = piSelected ? draft.piModel.trim() : codexSelected ? "" : model.value.trim();
     void call<SessionGetResult>("hosted.create", {
       path: cwd,
       agent: draft.agent,
       permissionMode,
       ...(chosenModel ? { model: chosenModel } : {}),
-      ...(!piSelected && effort.value.trim() ? { effort: effort.value.trim() } : {}),
+      ...(!piSelected && !codexSelected && effort.value.trim() ? { effort: effort.value.trim() } : {}),
+      ...(codexSelected && draft.threadId.trim() ? { threadId: draft.threadId.trim() } : {}),
       ...(piSelected && draft.piThinking.trim() ? { thinking: draft.piThinking.trim() } : {}),
       ...(piSelected && draft.subagentModel.trim() ? { subagentModel: draft.subagentModel.trim() } : {}),
       ...(piSelected && draft.subagentThinking.trim() ? { subagentThinking: draft.subagentThinking.trim() } : {}),
@@ -4950,23 +4978,33 @@ function hostedCreatePanel(
   const agentHint = el("p", { className: "hint" });
   const syncAgent = (): void => {
     const pi = draft.agent === "pi";
-    // pi 没有权限模式与思考程度；模型清单也要等它跑过一次才拿得到，选 pi 时一并收起。
-    for (const node of [modeField, modeHint, modelField, effortField, effortHint, optionsHint]) node.hidden = pi;
+    const codex = draft.agent === "codex-appserver";
+    // pi 与 codex 都没有 Claude Code 的权限模式与思考程度；pi 的模型清单还要跑过一次才拿得到。
+    for (const node of [modeField, modeHint]) node.hidden = pi || codex;
+    for (const node of [modelField, effortField, effortHint]) node.hidden = pi || codex;
+    optionsHint.hidden = pi;
     piModelField.hidden = !pi;
     piThinkingField.hidden = !pi;
     subagentField.hidden = !pi;
     subagentThinkingField.hidden = !pi;
     subagentHint.hidden = !pi;
+    threadIdField.hidden = !codex;
     const useSelect = piModelList.length > 0;
     subagentSelect.hidden = !useSelect;
     subagentModel.hidden = useSelect;
     argsHint.textContent = pi
       ? tr("打钩的参数随新建一起传给 pi；--mode、--session 这类会话与协议旗标不接受。")
-      : tr("打钩的参数随新建一起传给 claude；会话身份、输出协议与权限相关的旗标不接受。");
+      : codex
+        ? tr("打钩的参数随新建一起传给 codex；app-server、--sandbox、审批口径这类旗标不接受。")
+        : tr("打钩的参数随新建一起传给 claude；会话身份、输出协议与权限相关的旗标不接受。");
     agentHint.textContent = pi
       ? tr("pi 用 `pi --mode rpc` 常驻，斜杠命令、扩展提问与换模型都能在网页里用。")
-      : "";
-    agentHint.hidden = !pi;
+      : codex
+        ? tr(
+            "codex 走 OpenAI 官方 app-server 协议：每会话一个进程、流式回复、审批接进网页。默认沙箱 workspace-write，模型跟随本机 codex 配置。",
+          )
+        : "";
+    agentHint.hidden = !pi && !codex;
   };
   agent.addEventListener("change", () => {
     draft.agent = agent.value === "pi" ? "pi" : "claude";
@@ -4980,6 +5018,7 @@ function hostedCreatePanel(
     ]),
     el("label", { className: "field" }, [el("span", { text: tr("托管引擎") }), agent]),
     agentHint,
+    threadIdField,
     modeField,
     modeHint,
     modelField,
@@ -5452,6 +5491,107 @@ interface ChatState {
   rail?: RailState;
 }
 
+/**
+ * 接管前的确认页：讲清楚「谁在持有这条线程」和「桌面那边会看到什么」，
+ * 再给一条官方文档。用户反馈接管后桌面显示「对话已被接管」，得先说明白。
+ */
+function takeoverSheet(session: SessionSummary, onConfirm: () => void): void {
+  const mask = el("div", { className: "sheet-mask", attrs: { role: "presentation" } });
+  const finish = (): void => {
+    document.removeEventListener("keydown", onKey);
+    mask.remove();
+  };
+  const onKey = (event: KeyboardEvent): void => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      finish();
+    }
+  };
+  const cancel = button(tr("取消"), finish, "btn ghost");
+  const confirm = button(
+    tr("确认接管"),
+    () => {
+      finish();
+      onConfirm();
+    },
+    "btn primary",
+  );
+  mask.append(
+    el(
+      "aside",
+      {
+        className: "sheet",
+        attrs: { role: "dialog", "aria-modal": "true", "aria-label": tr("用 App Server 接管这条线程") },
+      },
+      [
+        el("header", { className: "sheet-head" }, [
+          el("h2", { className: "sheet-title", text: tr("用 App Server 接管这条线程") }),
+        ]),
+        el("p", {
+          className: "sheet-note",
+          text: tr("接管后由这台 Mac 上的 Bridge 起一个 codex app-server 进程，接着这条线程跑：网页里能发消息、看回复，历史从 codex 自己的记录里读出来。"),
+        }),
+        el("p", {
+          className: "sheet-note",
+          text: tr("同一条线程同一时刻只能有一个进程持有：接管之后 ChatGPT 桌面会显示「对话已被接管」，要回桌面接着用，先在网页里停掉这个会话；反过来，桌面正在跑这条线程时，这边也发不进去。"),
+        }),
+        el("p", {
+          className: "sheet-note",
+          text: tr("接管不改桌面里的线程本身，历史、标题都还在，只是换一个客户端来驱动它。"),
+        }),
+        el("p", { className: "sheet-note" }, [
+          el("a", {
+            attrs: { href: "https://developers.openai.com/codex/app-server", target: "_blank", rel: "noopener noreferrer" },
+            text: tr("官方说明：Codex App Server"),
+          }),
+        ]),
+        el("footer", { className: "sheet-foot" }, [el("div", { className: "actions" }, [cancel, confirm])]),
+      ],
+    ),
+  );
+  document.addEventListener("keydown", onKey);
+  mask.addEventListener("click", (event) => {
+    if (event.target === mask) finish();
+  });
+  document.body.append(mask);
+  confirm.focus();
+}
+
+/**
+ * Codex 桌面线程发不出去（这个版本的 ChatGPT 桌面已经移除本地 IPC）时，用官方 app-server
+ * 接管同一条线程：带上 threadId 去工程页预填新建表单，建完由 Bridge 自己驱动这一条线程。
+ */
+async function takeoverCodexThread(session: SessionSummary, trigger?: HTMLButtonElement): Promise<void> {
+  const cwd = snapshot?.projects.find((item) => item.projectId === session.projectId)?.cwd;
+  if (!cwd) {
+    flashNotice(tr("找不到这条线程的工程目录，无法接管"));
+    return;
+  }
+  const threadId = session.sessionId.slice(session.sessionId.indexOf(":") + 1);
+  if (trigger) trigger.disabled = true;
+  try {
+    const result = await call<SessionGetResult>(
+      "hosted.create",
+      { path: cwd, agent: "codex-appserver", threadId, title: session.title },
+      30_000,
+    );
+    // 聊天页读缓存快照，新会话得先进快照，否则跳过去会报「找不到这个会话」。
+    if (snapshot && !snapshot.sessions.some((item) => item.sessionId === result.session.sessionId)) {
+      snapshot = { ...snapshot, sessions: [result.session, ...snapshot.sessions] };
+    }
+    navigate({
+      level: "chat",
+      appId: "hosted",
+      projectId: result.session.projectId,
+      sessionId: result.session.sessionId,
+    });
+  } catch (error) {
+    flashNotice(tr(`接管失败：{0}`, messageOf(error)));
+  } finally {
+    if (trigger) trigger.disabled = false;
+  }
+}
+
 async function renderChat(route: Route & { level: "chat" }, token: number): Promise<void> {
   const data = snapshot!;
   const summary = data.sessions.find((item) => item.sessionId === route.sessionId);
@@ -5889,10 +6029,27 @@ async function renderChat(route: Route & { level: "chat" }, token: number): Prom
   const restore = button("", () => setCollapsed(false, true), "composer-restore");
   restore.append(icon("pencil"), el("span", { text: tr("写消息…") }));
 
+  // Codex 桌面线程现在只能用 app-server 接管着发：把入口放在输入框上面，别只留一句报错。
+  const composerNotice =
+    canSend || summary.kind !== "codex-thread"
+      ? null
+      : el("div", { className: "composer-blocked" }, [
+          el("span", {
+            className: "composer-blocked-text",
+            text: tr("这个版本的 ChatGPT 桌面没有可用的发送通道。"),
+          }),
+          (() => {
+            const node = button(tr("用 App Server 接管这个线程"), () => {}, "btn small");
+            node.addEventListener("click", () => takeoverSheet(summary, () => void takeoverCodexThread(summary, node)));
+            return node;
+          })(),
+        ]);
+
   const composer = el("form", { className: "composer" }, [
     attachList,
     fileInput,
     slashMenu,
+    ...(composerNotice ? [composerNotice] : []),
     el("div", { className: "composer-row" }, [
       attachButton,
       quickButton,

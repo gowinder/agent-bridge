@@ -1,4 +1,6 @@
 import {
+  RELAY_PING,
+  RELAY_PONG,
   RELAY_PROTOCOL_VERSION,
   RELAY_WS_PATH,
   type DeviceListResponse,
@@ -118,6 +120,19 @@ interface CloseInfo {
   reason: string;
 }
 
+/** 心跳参数；`0` 表示关掉对应行为（测试/排障时用）。 */
+export interface RelayHeartbeatOptions {
+  heartbeatIntervalMs?: number;
+  heartbeatTimeoutMs?: number;
+  closeGraceMs?: number;
+}
+
+const DEFAULT_HEARTBEAT_INTERVAL_MS = 30_000;
+const DEFAULT_HEARTBEAT_TIMEOUT_MS = 15_000;
+const DEFAULT_CLOSE_GRACE_MS = 3_000;
+/** 中继以 1006/1005 之类无信息的方式断线；应用层统一用 4000 表示"我方主动判死"。 */
+const FORCE_CLOSE_CODE = 4000;
+
 function websocketUrl(relayUrl: string, roomId: string): string {
   const url = new URL(relayUrl);
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
@@ -130,16 +145,28 @@ export class RelayClient {
   private ws: WebSocket | null = null;
   private closeResolve: ((info: CloseInfo) => void) | null = null;
   private readonly closedPromise: Promise<CloseInfo>;
+  private readonly heartbeatIntervalMs: number;
+  private readonly heartbeatTimeoutMs: number;
+  private readonly closeGraceMs: number;
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private pongTimer: ReturnType<typeof setTimeout> | null = null;
+  private closeGraceTimer: ReturnType<typeof setTimeout> | null = null;
+  /** closeResolve 只能触发一次：close 事件与兜底定时器可能先后到。 */
+  private settledClose = false;
 
   constructor(
     private readonly relayUrl: string,
     private readonly roomId: string,
     private readonly bridgeToken: string,
     private readonly handlers: RelayHandlers,
+    options: RelayHeartbeatOptions = {},
   ) {
     this.closedPromise = new Promise((resolve) => {
       this.closeResolve = resolve;
     });
+    this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
+    this.heartbeatTimeoutMs = options.heartbeatTimeoutMs ?? DEFAULT_HEARTBEAT_TIMEOUT_MS;
+    this.closeGraceMs = options.closeGraceMs ?? DEFAULT_CLOSE_GRACE_MS;
   }
 
   connect(timeoutMs = 10_000): Promise<void> {
@@ -174,6 +201,11 @@ export class RelayClient {
       ws.addEventListener("message", (event) => {
         const data = (event as MessageEvent).data as string | ArrayBuffer;
         if (typeof data === "string") {
+          // 心跳回应：中继的 auto-response 直接回一行文本，不走业务控制消息分支。
+          if (data === RELAY_PONG) {
+            this.clearPongTimer();
+            return;
+          }
           let message: RelayServerMessage;
           try {
             message = JSON.parse(data) as RelayServerMessage;
@@ -184,6 +216,7 @@ export class RelayClient {
             if (!settled) {
               settled = true;
               clearTimeout(timer);
+              this.startHeartbeat();
               resolve();
             }
             return;
@@ -206,6 +239,11 @@ export class RelayClient {
           }
           if (message.type === "peer.state") {
             this.handlers.onPeerState(message.bridgeOnline);
+            return;
+          }
+          // 字段顺序被中转层重排过时也认 pong（只认 type）。
+          if ((message as { type?: unknown }).type === "pong") {
+            this.clearPongTimer();
           }
           return;
         }
@@ -223,35 +261,133 @@ export class RelayClient {
 
       ws.addEventListener("close", (event) => {
         clearTimeout(timer);
+        this.clearTimers();
         this.ws = null;
         if (!settled) {
           settled = true;
           reject(new Error(`relay closed during hello (${event.code})`));
         }
-        this.closeResolve?.({ code: event.code, reason: event.reason });
+        this.resolveClosed({ code: event.code, reason: event.reason });
       });
     });
   }
 
   send(channel: string, frame: Uint8Array): void {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    const ws = this.ws;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
     const out = new Uint8Array(16 + frame.length);
     out.set(fromHex(channel), 0);
     out.set(frame, 16);
-    this.ws.send(out);
+    try {
+      ws.send(out);
+    } catch {
+      // 写失败说明底层 socket 已经死了：不能静默返回，否则调用方以为发出去了。
+      this.forceClose(FORCE_CLOSE_CODE, "send failed");
+    }
   }
 
   closeChannel(channel: string, reason?: string): void {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    const ws = this.ws;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
     if (!/^[0-9a-f]{32}$/.test(channel)) return;
-    this.ws.send(
-      JSON.stringify({
-        v: RELAY_PROTOCOL_VERSION,
-        type: "channel.close",
-        channel,
-        ...(reason === undefined ? {} : { reason }),
-      }),
-    );
+    try {
+      ws.send(
+        JSON.stringify({
+          v: RELAY_PROTOCOL_VERSION,
+          type: "channel.close",
+          channel,
+          ...(reason === undefined ? {} : { reason }),
+        }),
+      );
+    } catch {
+      this.forceClose(FORCE_CLOSE_CODE, "send failed");
+    }
+  }
+
+  /** hello 得到 ready 之后才开始：连接没建立就发 ping 会被中继当成脏数据。 */
+  private startHeartbeat(): void {
+    if (this.heartbeatIntervalMs <= 0) return;
+    this.clearHeartbeatTimer();
+    this.heartbeatTimer = setInterval(() => this.beat(), this.heartbeatIntervalMs);
+    this.heartbeatTimer.unref?.();
+  }
+
+  private beat(): void {
+    const ws = this.ws;
+    if (!ws) return;
+    // 上一个 ping 还在等 pong：继续等它的超时，不重置计时器（否则 timeout 永远追不上）。
+    if (this.pongTimer !== null) return;
+    if (ws.readyState !== WebSocket.OPEN) {
+      // 半开连接：socket 看着还在，其实早就不通了。
+      this.forceClose(FORCE_CLOSE_CODE, "heartbeat not open");
+      return;
+    }
+    try {
+      ws.send(RELAY_PING);
+    } catch {
+      this.forceClose(FORCE_CLOSE_CODE, "send failed");
+      return;
+    }
+    if (this.heartbeatTimeoutMs <= 0) return;
+    this.pongTimer = setTimeout(() => {
+      this.pongTimer = null;
+      this.forceClose(FORCE_CLOSE_CODE, "heartbeat timeout");
+    }, this.heartbeatTimeoutMs);
+    this.pongTimer.unref?.();
+  }
+
+  /**
+   * 主动判死：先正常 close，再挂一个兜底定时器。
+   *
+   * 死 socket 常常永远不派发 close 事件（对方机器断电、NAT 会话表过期），只靠
+   * `ws.close()` 会让 `waitClosed()` 永不 resolve，外层重连逻辑因此停摆。
+   */
+  private forceClose(code: number, reason: string): void {
+    this.clearTimers();
+    const ws = this.ws;
+    try {
+      ws?.close(code, reason);
+    } catch {
+      // ignore
+    }
+    if (this.closeGraceMs <= 0) {
+      this.ws = null;
+      this.resolveClosed({ code, reason });
+      return;
+    }
+    this.closeGraceTimer = setTimeout(() => {
+      this.closeGraceTimer = null;
+      this.ws = null;
+      this.resolveClosed({ code, reason });
+    }, this.closeGraceMs);
+    this.closeGraceTimer?.unref?.();
+  }
+
+  private resolveClosed(info: CloseInfo): void {
+    if (this.settledClose) return;
+    this.settledClose = true;
+    this.closeResolve?.(info);
+  }
+
+  private clearHeartbeatTimer(): void {
+    if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
+    this.heartbeatTimer = null;
+  }
+
+  private clearPongTimer(): void {
+    if (this.pongTimer) clearTimeout(this.pongTimer);
+    this.pongTimer = null;
+  }
+
+  private clearCloseGraceTimer(): void {
+    if (this.closeGraceTimer) clearTimeout(this.closeGraceTimer);
+    this.closeGraceTimer = null;
+  }
+
+  private clearTimers(): void {
+    this.clearHeartbeatTimer();
+    this.clearPongTimer();
+    this.clearCloseGraceTimer();
   }
 
   get connected(): boolean {
@@ -259,6 +395,7 @@ export class RelayClient {
   }
 
   close(code = 1000, reason = "shutdown"): void {
+    this.clearTimers();
     try {
       this.ws?.close(code, reason);
     } catch {
