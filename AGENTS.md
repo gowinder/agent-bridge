@@ -32,13 +32,20 @@
 
 ## 提交前检查
 
-- `npm run check`（`tsc -b` + web `tsc --noEmit`）必须通过。
+- `npm run check`（lint + `tsc -b` + web `tsc --noEmit`）必须通过。
 - 改动涉及 wasm 或 web 构建时，本地也跑一遍部署链路：
   - `npm run build:wasm -w @craftstead/crypto`
   - `npm run build -w @craftstead/web`
-- `npm test`（`npm run build && node --test apps/bridge/test`）也要通过；没有 lint 脚本。
+- `npm test`（`npm run build && node --test apps/bridge/test`）也要通过。
 
 ## 约定
 
 - 提交信息用中文 Angular 风格：`feat(scope): ...`、`fix(scope): ...`。
 - 会话来源（agent 适配器）新增或改动时，同步检查同级的其他适配器是否需要相同处理。
+
+## P0 工程门禁（2026-12-31 倒金字塔清单）
+
+- `npm run check` = lint + `tsc -b` + web `tsc --noEmit`；合并前 check 与 `npm test` 必须全绿。跑测试/实验脚本前 `AGENT_BRIDGE_HOME` 必须指向临时目录，绝不写生产 state/。
+- CI（`.github/workflows/ci.yml`）在 push/PR 跑 check + test，无密钥；与 deploy/release workflow 语义分离：不升版本号的合并不会触发 preview/production 部署（deploy.yml 以版本变化为门），发版仍走既有流程。
+- lint 只开抓 bug 规则（`eslint.config.mjs`），真 bug 规则禁降级 warn；TS 关 no-undef 由 tsc 兜底，各包 globals 分开配。
+- 部署后 `npm run verify:prod`：只读 GET 探正式域 agent-bridge.craftstead.app（web shell、/v1/health、/v1/ws 426），不带 token、不开房间。relay 只暴露协议版本，应用版本号以 GitHub release/CHANGELOG 对照。
