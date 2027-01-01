@@ -8,9 +8,6 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
-    env:
-      # State-dir isolation: tests must never touch a real registry/state.
-      AGENT_BRIDGE_HOME: ${{ runner.temp }}/agent-bridge-home
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -19,4 +16,5 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run check
-      - run: npm test
+      # State-dir isolation: tests must never touch a real registry/state.
+      - run: AGENT_BRIDGE_HOME="$RUNNER_TEMP/agent-bridge-home" npm test
